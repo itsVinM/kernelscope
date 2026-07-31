@@ -1,6 +1,5 @@
 use num_complex::Complex;
 use rustfft::FftPlanner;
-use wide::f64x4;
 
 // ── Shared FFT prep ───────────────────────────────────────
 
@@ -11,8 +10,12 @@ struct FftResult {
 }
 
 fn fft_forward(samples: &[f64], sample_rate: f64) -> Result<FftResult, String> {
-    if samples.is_empty() { return Err("empty signal".into()); }
-    if sample_rate <= 0.0 { return Err("sample_rate must be positive".into()); }
+    if samples.is_empty() {
+        return Err("empty signal".into());
+    }
+    if sample_rate <= 0.0 {
+        return Err("sample_rate must be positive".into());
+    }
 
     let n = samples.len();
     let mut buf: Vec<Complex<f64>> = samples.iter().map(|&v| Complex::new(v, 0.0)).collect();
@@ -20,7 +23,11 @@ fn fft_forward(samples: &[f64], sample_rate: f64) -> Result<FftResult, String> {
     let mut planner = FftPlanner::new();
     planner.plan_fft_forward(n).process(&mut buf);
 
-    Ok(FftResult { buf, freq_res: sample_rate / n as f64, half_n: n / 2 })
+    Ok(FftResult {
+        buf,
+        freq_res: sample_rate / n as f64,
+        half_n: n / 2,
+    })
 }
 
 // ── Public API ────────────────────────────────────────────
@@ -48,43 +55,10 @@ pub fn psd(samples: &[f64], sample_rate: f64) -> Result<Vec<Vec<f64>>, String> {
     Ok(vec![freqs, power])
 }
 
-pub fn psd_vectorized(samples: &[f64], sample_rate: f64) -> Result<Vec<Vec<f64>>, String> {
-    let r = fft_forward(samples, sample_rate)?;
-    let scale = 2.0 / (sample_rate * r.buf.len() as f64);
-    let h = r.half_n;
-    let mut freqs = Vec::with_capacity(h);
-    let mut power = Vec::with_capacity(h);
-
-    // DC bin
-    if h > 0 {
-        freqs.push(0.0);
-        power.push(r.buf[0].norm_sqr() * scale * 0.5);
-    }
-
-    // SIMD: 4 bins at a time
-    let vs = f64x4::splat(scale);
-    let mut i = 1;
-    while i + 4 <= h {
-        let re = f64x4::new([r.buf[i].re, r.buf[i+1].re, r.buf[i+2].re, r.buf[i+3].re]);
-        let im = f64x4::new([r.buf[i].im, r.buf[i+1].im, r.buf[i+2].im, r.buf[i+3].im]);
-        let ps = ((re * re) + (im * im)) * vs;
-        let a = ps.to_array();
-        freqs.extend_from_slice(&[
-            i as f64 * r.freq_res, (i+1) as f64 * r.freq_res,
-            (i+2) as f64 * r.freq_res, (i+3) as f64 * r.freq_res,
-        ]);
-        power.extend_from_slice(&a);
-        i += 4;
-    }
-    for j in i..h {
-        freqs.push(j as f64 * r.freq_res);
-        power.push(r.buf[j].norm_sqr() * scale);
-    }
-    Ok(vec![freqs, power])
-}
-
 pub fn thd(samples: &[f64], fundamental_hz: f64, sample_rate: f64) -> Result<f64, String> {
-    if fundamental_hz <= 0.0 || sample_rate <= 0.0 { return Err("frequencies must be positive".into()); }
+    if fundamental_hz <= 0.0 || sample_rate <= 0.0 {
+        return Err("frequencies must be positive".into());
+    }
     let r = fft_forward(samples, sample_rate)?;
     let n = r.buf.len();
     let fund_bin = (fundamental_hz / r.freq_res).round() as usize;
@@ -95,16 +69,26 @@ pub fn thd(samples: &[f64], fundamental_hz: f64, sample_rate: f64) -> Result<f64
     let peak = |bin: usize, w: usize| -> f64 {
         let lo = bin.saturating_sub(w);
         let hi = (bin + w + 1).min(n / 2);
-        (lo..hi).map(|i| r.buf[i].norm_sqr()).fold(0.0_f64, f64::max)
+        (lo..hi)
+            .map(|i| r.buf[i].norm_sqr())
+            .fold(0.0_f64, f64::max)
     };
 
     let fp = peak(fund_bin, 2);
-    if fp == 0.0 { return Ok(0.0); }
+    if fp == 0.0 {
+        return Ok(0.0);
+    }
 
-    let hp: f64 = (2..=10).map(|h| {
-        let b = (h as f64 * fundamental_hz / r.freq_res).round() as usize;
-        if b < n / 2 { peak(b, 2) } else { 0.0 }
-    }).sum();
+    let hp: f64 = (2..=10)
+        .map(|h| {
+            let b = (h as f64 * fundamental_hz / r.freq_res).round() as usize;
+            if b < n / 2 {
+                peak(b, 2)
+            } else {
+                0.0
+            }
+        })
+        .sum();
 
     Ok((hp / fp).sqrt() * 100.0)
 }
@@ -114,7 +98,9 @@ mod tests {
     use super::*;
 
     fn sine(freq: f64, sr: f64, n: usize) -> Vec<f64> {
-        (0..n).map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / sr).sin()).collect()
+        (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / sr).sin())
+            .collect()
     }
 
     #[test]
@@ -122,7 +108,11 @@ mod tests {
         let sr = 1000.0;
         let s = sine(50.0, sr, 1024);
         let r = fft_analysis(&s, sr).unwrap();
-        let peak = r[1].iter().enumerate().max_by(|a,b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        let peak = r[1]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
         let peak_freq = r[0][peak.0];
         assert!((peak_freq - 50.0).abs() < 5.0, "peak at {peak_freq}");
     }

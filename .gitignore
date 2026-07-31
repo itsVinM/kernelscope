@@ -1,7 +1,3 @@
-.venv/
+target/
 __pycache__/
 *.pyc
-target/
-*.whl
-*.so
-.pytest_cache/

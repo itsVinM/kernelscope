@@ -38,9 +38,9 @@ pub fn save_csv(
     // Data rows
     for i in 0..n_pts {
         write!(&mut buf, "{}", fmt_f64(time_axis[i])).map_err(|e| format!("write: {e}"))?;
-        for ch in 0..n_ch {
-            if i < data_matrix[ch].len() {
-                write!(&mut buf, ",{}", fmt_f64(data_matrix[ch][i])).map_err(|e| format!("write: {e}"))?;
+        for row in data_matrix.iter().take(n_ch) {
+            if i < row.len() {
+                write!(&mut buf, ",{}", fmt_f64(row[i])).map_err(|e| format!("write: {e}"))?;
             } else {
                 buf.push(',');
             }
@@ -81,10 +81,13 @@ pub fn save_h5(
     }
 
     // Metadata as a group of string datasets
-    let meta_grp = file.create_group("metadata").map_err(|e| format!("group metadata: {e}"))?;
+    let meta_grp = file
+        .create_group("metadata")
+        .map_err(|e| format!("group metadata: {e}"))?;
     for (k, v) in metadata {
         let bytes = v.as_bytes();
-        meta_grp.new_dataset_builder()
+        meta_grp
+            .new_dataset_builder()
             .with_data(bytes)
             .create(k.as_str())
             .map_err(|e| format!("attr {k}: {e}"))?;
@@ -108,7 +111,12 @@ pub fn save_h5(
 mod tests {
     use super::*;
 
-    fn test_data() -> (Vec<f64>, Vec<Vec<f64>>, HashMap<String, String>, Vec<String>) {
+    fn test_data() -> (
+        Vec<f64>,
+        Vec<Vec<f64>>,
+        HashMap<String, String>,
+        Vec<String>,
+    ) {
         let time = vec![0.0, 0.001, 0.002];
         let ch1 = vec![0.0, 1.0, 0.0];
         let ch2 = vec![1.0, 0.0, -1.0];

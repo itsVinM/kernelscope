@@ -1,131 +1,82 @@
 # valicore
 
-**Rust-backed oscilloscope driver and signal analysis for Python.**
+**Rust oscilloscope driver + signal analysis library, with a JSON CLI and a thin Python orchestrator.**
 
-Control 10 oscilloscope brands through a single YAML-driven API, capture waveforms over async TCP, and analyze signals with SIMD-accelerated DSP — all from Python.
+Drive 10 oscilloscope brands over async TCP (SCPI), capture waveforms, and analyze signals with DSP. The core is pure Rust; Python shells out to the compiled binary for orchestration and data analysis.
 
-## Install
+## Build
 
 ```bash
-pip install maturin
-maturin develop --release
+cargo build --release
+# binary at target/release/valicore
 ```
 
-## Quick start
+## CLI
+
+Everything is JSON in, JSON out — parse it with `jq` or `python -c json`.
+
+```bash
+# Instrument control
+valicore brands                          # supported brands
+valicore detect 192.168.1.15             # auto-detect brand
+valicore query RIGOL 192.168.1.15 "*IDN?"
+valicore waveform RIGOL 192.168.1.15 1   # channel 1 samples
+valicore all-waveforms RIGOL 192.168.1.15
+
+# Signal analysis (samples = JSON array of floats)
+valicore signal fft samples.json 1000            # {frequencies_hz, magnitudes}
+valicore signal psd samples.json 1000            # {frequencies_hz, power_density}
+valicore signal stats samples.json               # 11 metrics
+valicore signal thd samples.json 50 1000         # THD % at 50 Hz
+valicore signal window samples.json blackman
+valicore signal filter samples.json lowpass 0.3 2
+
+# Export
+valicore save csv out.csv time.json data.json
+valicore save h5 out.h5 time.json data.json   # requires --features hdf5
+```
+
+## Python orchestrator
+
+Python is an orchestrator only — it runs the compiled exe as a subprocess and hands you data for analysis.
 
 ```python
-from valicore import Oscilloscope, RustSignalProcessor
+from valicore import brands, detect, query, waveform, fft, stats, thd
 
-# Auto-detect brand and connect
-scope = Oscilloscope.from_ip("192.168.1.15")
-print(scope.brand())  # "RIGOL"
+print(brands())
+scope_brand = detect("192.168.1.15")
+raw = query(scope_brand, "192.168.1.15", "*IDN?")
+data = waveform(scope_brand, "192.168.1.15", "1")
 
-# Configure and capture
-scope.setting("vertical_scale", [("ch", "1"), ("val", "0.5")])
-data = scope.get_waveform("1")
-scope.close()
-
-# Analyze
-stats = RustSignalProcessor.stats(data)
-fft = RustSignalProcessor.fft(data, sample_rate=1e6)
+import numpy as np
+result = fft(data, sample_rate=1e6)          # computed in Rust
+metrics = stats(data)                        # 11 metrics, computed in Rust
+distortion = thd(data, 50, 1000)             # THD %
 ```
 
-## Oscilloscope control
+## Library usage
 
-```python
-scope = Oscilloscope("RS")
-scope.connect("192.168.1.10")
+```rust
+use valicore::Oscilloscope;
 
-# Settings — YAML resolves to brand-specific SCPI
-scope.setting("vertical_scale", [("ch", "1"), ("val", "0.5")])
-scope.setting("trigger_level", [("ch", "1"), ("val", "0.0")])
-scope.setting("coupling", [("ch", "1"), ("val", "DC")])
-
-# Actions
-scope.reset()
-scope.autoset()
-scope.run()
-
-# Waveform
-data = scope.get_waveform("1")
-time_axis, data_matrix, metadata = scope.get_all_waveforms()
+let mut scope = Oscilloscope::from_ip("192.168.1.15", None, 5000).await?;
+let data = scope.get_waveform("1").await?;
+let stats = valicore::compute_stats(&data);
+let (freqs, mags) = valicore::fft_analysis(&data, 1e6)?;
 ```
+
+## Design
+
+- `src/engine/oscilloscope.rs` — async SCPI over TCP, brand detection via `*IDN?`, YAML-driven per-brand command mapping (`src/engine/oscilloscope.yaml`)
+- `src/signal/` — FFT, PSD, statistics, windowing, IIR filtering, THD, cross-correlation
+- `src/engine/save.rs` — CSV + optional HDF5 export
+- `src/main.rs` — the JSON CLI every other tool talks to
 
 **Supported brands:** Rohde & Schwarz, Tektronix, Keysight, Rigol, Yokogawa, Siglent, LeCroy, GW Instek, Prodigit, Owon
-
-## Signal analysis
-
-```python
-from valicore import RustSignalProcessor as sp
-
-fft = sp.fft(data, sample_rate=1e6)          # FFT
-psd = sp.psd(data, sample_rate=1e6)          # Power spectral density
-stats = sp.stats(data)                       # 11 metrics (mean, std, rms, etc.)
-windowed = sp.window(data, "blackman")       # Windowing
-filtered = sp.filter(data, "lowpass", 0.3)   # IIR filtering
-thd = sp.thd(data, 1000, 1e6)               # THD %
-corr = sp.cross_correlate(a, b)             # Cross-correlation
-```
-
-## Test campaigns
-
-```yaml
-title: "Power Supply Validation"
-instruments:
-  dmm:
-    kind: keysight_34460a
-    resource: "TCPIP0::192.168.1.100::inst0::INSTR"
-groups:
-  voltage_accuracy:
-    steps:
-      - name: "3.3V rail"
-        instrument: dmm
-        command: "MEAS:VOLT:DC? 10,0.001"
-        measurements:
-          - name: Vout_3v3
-            limits:
-              - op: within
-                value: 3.3
-                tolerance: 0.1
-```
-
-```python
-from valicore._rust import py_run_campaign
-results = py_run_campaign("campaign.yaml")
-```
-
-## Observability
-
-```bash
-# Structured logging
-RUST_LOG=valicore_rs=debug python script.py
-
-# Prometheus metrics (set before import)
-export VALICORE_METRICS_ADDR="0.0.0.0:9090"
-python -c "from valicore import Oscilloscope"
-
-# Health/metrics
-curl http://localhost:9090/health
-curl http://localhost:9090/metrics
-```
-
-**Metrics:** `valicore_campaigns_total`, `valicore_campaign_steps_total`, `valicore_tcp_queries_total`, `valicore_signal_processing_duration_seconds`, `valicore_active_instruments`
-
-## Docker
-
-```bash
-maturin develop --release
-docker compose up -d
-docker compose exec valicore bash
-```
 
 ## Testing
 
 ```bash
-cargo test           # Rust unit tests
-pytest tests/ -v     # Python integration tests
+cargo test        # Rust unit tests
+cargo clippy -- -D warnings
 ```
-
-## License
-
-MIT
