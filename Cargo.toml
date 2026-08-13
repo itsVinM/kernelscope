@@ -4,20 +4,12 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rustfft = "6"
-num-complex = "0.4"
-rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 serde_json = "1"
-tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros", "sync", "signal"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-hdf5 = { version = "0.8", optional = true }
-
-[features]
-default = []
-hdf5 = ["dep:hdf5"]
 
 [profile.release]
 opt-level = 3

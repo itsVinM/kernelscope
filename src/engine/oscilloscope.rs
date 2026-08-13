@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -155,6 +155,20 @@ async fn read_binary_block(stream: &mut TcpStream) -> Result<Vec<u8>, ScopeError
 
 // ── Oscilloscope ────────────────────────────────────────────────────
 
+/// A single entry of the multi-brand driver table: who it matches, how to
+/// talk to it, and its full SCPI command set.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrandInfo {
+    pub brand: String,
+    pub description: String,
+    pub default_ip: String,
+    pub idn_pattern: String,
+    pub endian: String,
+    pub quirks: String,
+    /// `(command name, SCPI template)` pairs, sorted by name.
+    pub commands: Vec<(String, String)>,
+}
+
 pub struct Oscilloscope {
     brand: String,
     spec: ScopeSpec,
@@ -180,6 +194,44 @@ impl Oscilloscope {
             .collect();
         b.sort();
         Ok(b)
+    }
+
+    /// Public, serializable view of one brand's driver entry.
+    pub fn brand_info(brand: &str) -> Result<BrandInfo, ScopeError> {
+        Self::brand_table()?
+            .into_iter()
+            .find(|b| b.brand == brand)
+            .ok_or_else(|| {
+                ScopeError::Config(format!(
+                    "unknown brand '{brand}', available: {}",
+                    Self::brands().unwrap_or_default().join(", ")
+                ))
+            })
+    }
+
+    /// Full multi-brand driver table: every supported brand and its SCPI
+    /// command set, ready to serialize (CLI, `/brands` API, docs).
+    pub fn brand_table() -> Result<Vec<BrandInfo>, ScopeError> {
+        let lib = Self::load_library().map_err(ScopeError::Config)?;
+        let mut out: Vec<BrandInfo> = lib
+            .scopes
+            .into_iter()
+            .map(|(brand, spec)| BrandInfo {
+                brand,
+                description: spec.description,
+                default_ip: spec.default_ip,
+                idn_pattern: spec.idn_pattern,
+                endian: spec.endian,
+                quirks: spec.quirks,
+                commands: {
+                    let mut c: Vec<(String, String)> = spec.cmds.into_iter().collect();
+                    c.sort_by(|a, b| a.0.cmp(&b.0));
+                    c
+                },
+            })
+            .collect();
+        out.sort_by(|a, b| a.brand.cmp(&b.brand));
+        Ok(out)
     }
 
     /// Probe an endpoint with `*IDN?` and match the reply against the driver table.
