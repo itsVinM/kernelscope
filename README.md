@@ -1,8 +1,10 @@
 # scopedriver
 
-**Rust oscilloscope driver + signal analysis library, with a JSON CLI and a thin Python orchestrator.**
+**Multi-brand oscilloscope driver in Rust.** One async TCP/SCPI driver that talks to 10 oscilloscope brands — auto-detects the make from the `*IDN?` reply, then speaks each brand's dialect from a declarative YAML command table.
 
-Drive 10 oscilloscope brands over async TCP (SCPI), capture waveforms, and analyze signals with DSP. The core is pure Rust; Python shells out to the compiled binary for orchestration and data analysis.
+## Why
+
+SCPI is the common wire protocol, but every vendor spells the commands differently — byte order, waveform formats, even which settings exist. This driver captures that knowledge once per brand in one YAML table, and the Rust code stays identical across instruments.
 
 ## Build
 
@@ -13,75 +15,53 @@ cargo build --release
 
 ## CLI
 
-Everything is JSON in, JSON out — pipe it to `jq` or `python -m json.tool`.
+Everything is JSON out — pipe it to `jq` or `python -m json.tool`.
 
 ```bash
-# Instrument control
-scopedriver brands                          # supported brands
-scopedriver detect 192.168.1.15             # auto-detect brand
-scopedriver query RIGOL 192.168.1.15 "*IDN?"
-scopedriver waveform RIGOL 192.168.1.15 1   # channel 1 samples
-scopedriver all-waveforms RIGOL 192.168.1.15
+# The multi-brand driver
+scopedriver brands                              # full driver table: 10 brands + command sets
+scopedriver brand-info RIGOL                    # one brand's complete SCPI command set
+scopedriver detect 192.168.1.15                 # auto-detect brand from *IDN?
+scopedriver query RIGOL 192.168.1.15 "*IDN?"    # send one SCPI query
+scopedriver waveform RIGOL 192.168.1.15 1       # one channel of samples
+scopedriver all-waveforms RIGOL 192.168.1.15    # all active channels as JSON
 
-# Signal analysis (samples = JSON array of floats)
-scopedriver signal fft samples.json 1000            # {frequencies_hz, magnitudes}
-scopedriver signal psd samples.json 1000            # {frequencies_hz, power_density}
-scopedriver signal stats samples.json               # 11 metrics
-scopedriver signal thd samples.json 50 1000         # THD % at 50 Hz
-scopedriver signal window samples.json blackman
-scopedriver signal filter samples.json lowpass 0.3 2
-scopedriver signal correlate a.json b.json
-
-# Export
-scopedriver save csv out.csv time.json data.json
-scopedriver save h5 out.h5 time.json data.json   # requires --features hdf5
+# No hardware? The built-in fake instrument drives the whole driver.
+scopedriver demo                                # detect + stream frames against the mock
 ```
-
-## Python orchestrator
-
-Python is an orchestrator only — it runs the compiled exe as a subprocess and hands you data for analysis.
-
-```python
-import sys
-sys.path.insert(0, "python")           # path to python/scopedriver.py
-from scopedriver import brands, detect, query, waveform, all_waveforms, fft, stats, thd
-
-print(brands())
-scope_brand = detect("192.168.1.15")
-raw = query(scope_brand, "192.168.1.15", "*IDN?")
-data = waveform(scope_brand, "192.168.1.15", "1")
-
-result = fft(data, sample_rate=1e6)   # computed in Rust
-metrics = stats(data)                 # 11 metrics, computed in Rust
-distortion = thd(data, 50, 1000)      # THD %
-```
-
-The wrapper covers the subcommands above; `signal window/filter/correlate` and `save csv/h5` are only exposed via the CLI.
 
 ## Library usage
 
 ```rust
 use scopedriver::Oscilloscope;
 
+// Detect the brand, open the connection, read waveforms.
 let mut scope = Oscilloscope::from_ip("192.168.1.15", None, 5000).await?;
-let data = scope.get_waveform("1").await?;
-let stats = scopedriver::compute_stats(&data);
-let (freqs, mags) = scopedriver::fft_analysis(&data, 1e6)?;
+let wf = scope.get_all_waveforms().await?;
+
+// Or inspect the driver table without touching hardware.
+for b in Oscilloscope::brand_table()? {
+    println!("{} — {} ({} commands)", b.brand, b.description, b.commands.len());
+}
 ```
 
 ## Design
 
-- `src/engine/oscilloscope.rs` — async SCPI over TCP, brand detection via `*IDN?`, YAML-driven per-brand command mapping (`src/engine/oscilloscope.yaml`)
-- `src/signal/` — FFT, PSD, statistics, windowing, IIR filtering, THD, cross-correlation
-- `src/engine/save.rs` — CSV + optional HDF5 export
-- `src/main.rs` — the JSON CLI every other tool talks to
+- `src/engine/oscilloscope.rs` — async SCPI over TCP: brand detection via `*IDN?`, per-brand settings/gettings dispatch, waveform capture (ASCII and SCPI binary blocks, per-brand endian)
+- `src/engine/oscilloscope.yaml` — the driver table: one entry per brand with description, default IP, `*IDN?` match pattern, byte endian, quirks, and 25+ SCPI command templates
+- `src/engine/mock.rs` — an in-process fake instrument (`*IDN?` + binary waveform), so the driver is testable and demo-able without hardware
+- `src/main.rs` — the JSON CLI
 
 **Supported brands:** Rohde & Schwarz, Tektronix, Keysight, Rigol, Yokogawa, Siglent, LeCroy, GW Instek, Prodigit, Owon
+
+## Adding a brand
+
+Add one YAML entry to `src/engine/oscilloscope.yaml`. The driver picks it up automatically — no Rust changes.
 
 ## Testing
 
 ```bash
-cargo test              # Rust unit tests
+cargo test              # driver tests, including *IDN? detection against the mock
 cargo fmt --check
 cargo clippy -- -D warnings
 ```
