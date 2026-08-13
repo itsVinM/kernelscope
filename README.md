@@ -1,4 +1,4 @@
-# valicore
+# scopedriver
 
 **Rust oscilloscope driver + signal analysis library, with a JSON CLI and a thin Python orchestrator.**
 
@@ -8,32 +8,33 @@ Drive 10 oscilloscope brands over async TCP (SCPI), capture waveforms, and analy
 
 ```bash
 cargo build --release
-# binary at target/release/valicore
+# binary at target/release/scopedriver
 ```
 
 ## CLI
 
-Everything is JSON in, JSON out — parse it with `jq` or `python -c json`.
+Everything is JSON in, JSON out — pipe it to `jq` or `python -m json.tool`.
 
 ```bash
 # Instrument control
-valicore brands                          # supported brands
-valicore detect 192.168.1.15             # auto-detect brand
-valicore query RIGOL 192.168.1.15 "*IDN?"
-valicore waveform RIGOL 192.168.1.15 1   # channel 1 samples
-valicore all-waveforms RIGOL 192.168.1.15
+scopedriver brands                          # supported brands
+scopedriver detect 192.168.1.15             # auto-detect brand
+scopedriver query RIGOL 192.168.1.15 "*IDN?"
+scopedriver waveform RIGOL 192.168.1.15 1   # channel 1 samples
+scopedriver all-waveforms RIGOL 192.168.1.15
 
 # Signal analysis (samples = JSON array of floats)
-valicore signal fft samples.json 1000            # {frequencies_hz, magnitudes}
-valicore signal psd samples.json 1000            # {frequencies_hz, power_density}
-valicore signal stats samples.json               # 11 metrics
-valicore signal thd samples.json 50 1000         # THD % at 50 Hz
-valicore signal window samples.json blackman
-valicore signal filter samples.json lowpass 0.3 2
+scopedriver signal fft samples.json 1000            # {frequencies_hz, magnitudes}
+scopedriver signal psd samples.json 1000            # {frequencies_hz, power_density}
+scopedriver signal stats samples.json               # 11 metrics
+scopedriver signal thd samples.json 50 1000         # THD % at 50 Hz
+scopedriver signal window samples.json blackman
+scopedriver signal filter samples.json lowpass 0.3 2
+scopedriver signal correlate a.json b.json
 
 # Export
-valicore save csv out.csv time.json data.json
-valicore save h5 out.h5 time.json data.json   # requires --features hdf5
+scopedriver save csv out.csv time.json data.json
+scopedriver save h5 out.h5 time.json data.json   # requires --features hdf5
 ```
 
 ## Python orchestrator
@@ -41,28 +42,31 @@ valicore save h5 out.h5 time.json data.json   # requires --features hdf5
 Python is an orchestrator only — it runs the compiled exe as a subprocess and hands you data for analysis.
 
 ```python
-from valicore import brands, detect, query, waveform, fft, stats, thd
+import sys
+sys.path.insert(0, "python")           # path to python/scopedriver.py
+from scopedriver import brands, detect, query, waveform, all_waveforms, fft, stats, thd
 
 print(brands())
 scope_brand = detect("192.168.1.15")
 raw = query(scope_brand, "192.168.1.15", "*IDN?")
 data = waveform(scope_brand, "192.168.1.15", "1")
 
-import numpy as np
-result = fft(data, sample_rate=1e6)          # computed in Rust
-metrics = stats(data)                        # 11 metrics, computed in Rust
-distortion = thd(data, 50, 1000)             # THD %
+result = fft(data, sample_rate=1e6)   # computed in Rust
+metrics = stats(data)                 # 11 metrics, computed in Rust
+distortion = thd(data, 50, 1000)      # THD %
 ```
+
+The wrapper covers the subcommands above; `signal window/filter/correlate` and `save csv/h5` are only exposed via the CLI.
 
 ## Library usage
 
 ```rust
-use valicore::Oscilloscope;
+use scopedriver::Oscilloscope;
 
 let mut scope = Oscilloscope::from_ip("192.168.1.15", None, 5000).await?;
 let data = scope.get_waveform("1").await?;
-let stats = valicore::compute_stats(&data);
-let (freqs, mags) = valicore::fft_analysis(&data, 1e6)?;
+let stats = scopedriver::compute_stats(&data);
+let (freqs, mags) = scopedriver::fft_analysis(&data, 1e6)?;
 ```
 
 ## Design
@@ -77,6 +81,9 @@ let (freqs, mags) = valicore::fft_analysis(&data, 1e6)?;
 ## Testing
 
 ```bash
-cargo test        # Rust unit tests
+cargo test              # Rust unit tests
+cargo fmt --check
 cargo clippy -- -D warnings
 ```
+
+CI runs all three on push/PR (`.github/workflows/ci.yml`).

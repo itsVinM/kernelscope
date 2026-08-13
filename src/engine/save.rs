@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn csv_roundtrip() {
         let (time, data, meta, labels) = test_data();
-        let path = std::env::temp_dir().join("valicore_test.csv");
+        let path = std::env::temp_dir().join("scopedriver_test.csv");
         let result = save_csv(&path, &time, &data, &meta, &labels);
         assert!(result.is_ok());
 
@@ -153,7 +153,7 @@ mod tests {
         let data = vec![vec![10.0, 20.0, 30.0]];
         let meta = HashMap::new();
         let labels = vec!["voltage".into()];
-        let path = std::env::temp_dir().join("valicore_test_single.csv");
+        let path = std::env::temp_dir().join("scopedriver_test_single.csv");
         save_csv(&path, &time, &data, &meta, &labels).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
@@ -166,7 +166,7 @@ mod tests {
     fn csv_empty_metadata() {
         let time = vec![0.0];
         let data = vec![vec![1.0]];
-        let path = std::env::temp_dir().join("valicore_test_nometa.csv");
+        let path = std::env::temp_dir().join("scopedriver_test_nometa.csv");
         save_csv(&path, &time, &data, &HashMap::new(), &["x".into()]).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(!content.contains("#"));
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn h5_roundtrip() {
         let (time, data, meta, labels) = test_data();
-        let path = std::env::temp_dir().join("valicore_test.h5");
+        let path = std::env::temp_dir().join("scopedriver_test.h5");
         let result = save_h5(&path, &time, &data, &meta, &labels);
         if let Err(ref e) = result {
             eprintln!("save_h5 error: {e}");

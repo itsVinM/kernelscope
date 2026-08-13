@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use scopedriver::Oscilloscope;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
-use valicore::Oscilloscope;
 
 fn rt() -> Runtime {
     Runtime::new().expect("failed to create tokio runtime")
@@ -11,7 +11,7 @@ fn rt() -> Runtime {
 
 #[derive(Parser)]
 #[command(
-    name = "valicore",
+    name = "scopedriver",
     about = "Rust oscilloscope driver + signal analysis"
 )]
 struct Cli {
@@ -192,7 +192,7 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
                 sample_rate,
             } => {
                 let s = load_samples(&samples)?;
-                valicore::fft_analysis(&s, sample_rate)
+                scopedriver::fft_analysis(&s, sample_rate)
                     .map(|r| json!({ "frequencies_hz": r[0], "magnitudes": r[1] }))
             }
             SignalCmd::Psd {
@@ -200,12 +200,12 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
                 sample_rate,
             } => {
                 let s = load_samples(&samples)?;
-                valicore::psd(&s, sample_rate)
+                scopedriver::psd(&s, sample_rate)
                     .map(|r| json!({ "frequencies_hz": r[0], "power_density": r[1] }))
             }
             SignalCmd::Stats { samples } => {
                 let s = load_samples(&samples)?;
-                Ok(json!({ "stats": valicore::compute_stats(&s) }))
+                Ok(json!({ "stats": scopedriver::compute_stats(&s) }))
             }
             SignalCmd::Thd {
                 samples,
@@ -213,14 +213,15 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
                 sample_rate,
             } => {
                 let s = load_samples(&samples)?;
-                valicore::thd(&s, fundamental_hz, sample_rate).map(|v| json!({ "thd_percent": v }))
+                scopedriver::thd(&s, fundamental_hz, sample_rate)
+                    .map(|v| json!({ "thd_percent": v }))
             }
             SignalCmd::Window {
                 samples,
                 window_type,
             } => {
                 let s = load_samples(&samples)?;
-                valicore::apply_window(&s, &window_type).map(|w| json!({ "windowed": w }))
+                scopedriver::apply_window(&s, &window_type).map(|w| json!({ "windowed": w }))
             }
             SignalCmd::Filter {
                 samples,
@@ -229,13 +230,13 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
                 order,
             } => {
                 let s = load_samples(&samples)?;
-                valicore::apply_filter(&s, &filter_type, cutoff, order)
+                scopedriver::apply_filter(&s, &filter_type, cutoff, order)
                     .map(|f| json!({ "filtered": f }))
             }
             SignalCmd::Correlate { a, b } => {
                 let x = load_samples(&a)?;
                 let y = load_samples(&b)?;
-                Ok(json!({ "correlation": valicore::cross_correlation(&x, &y) }))
+                Ok(json!({ "correlation": scopedriver::cross_correlation(&x, &y) }))
             }
         },
         Command::Save { cmd } => match cmd {
@@ -246,7 +247,7 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
             } => {
                 let t = load_samples(&time_axis)?;
                 let d = load_samples(&data)?;
-                valicore::engine::save::save_csv(
+                scopedriver::engine::save::save_csv(
                     &out,
                     &t,
                     &[d],
@@ -262,7 +263,7 @@ fn run(cli: Cli, r: &Runtime) -> Result<Value, String> {
             } => {
                 let t = load_samples(&time_axis)?;
                 let d = load_samples(&data)?;
-                valicore::engine::save::save_h5(
+                scopedriver::engine::save::save_h5(
                     &out,
                     &t,
                     &[d],

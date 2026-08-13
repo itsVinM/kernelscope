@@ -1,6 +1,6 @@
-"""Thin orchestrator for the valicore Rust CLI.
+"""Thin orchestrator for the scopedriver Rust CLI.
 
-Discovers the compiled `valicore` binary and wraps it in Python
+Discovers the compiled `scopedriver` binary and wraps it in Python
 calls. Python is used only for orchestration and data analysis;
 all DSP happens inside the Rust exe.
 """
@@ -14,10 +14,10 @@ from pathlib import Path
 
 
 def find_binary() -> str:
-    exe = shutil.which("valicore")
+    exe = shutil.which("scopedriver")
     if exe:
         return exe
-    return str(Path(__file__).resolve().parent.parent / "target" / "release" / "valicore")
+    return str(Path(__file__).resolve().parent.parent / "target" / "release" / "scopedriver")
 
 
 BIN = find_binary()
