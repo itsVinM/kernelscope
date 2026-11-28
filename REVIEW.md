@@ -3,7 +3,7 @@
 ## What changed
 
 - Removed the oscilloscope backend, SCPI dialect table, fake scope, waveform CSV, and the low-level debug adapter entirely.
-- Renamed the crate/binary to `driveranalyzer`; the GitHub repository keeps its historical name `scopedriver`.
+- Renamed the crate, binary, and GitHub repository to `driveranalyzer` (the old `scopedriver` URL redirects).
 - Replaced `MacAnalyzer` with `DriverAnalyzer` and a `Platform` enum: `MacOS`, `Linux`, `Container`.
 - Added Linux local sources (`lsmod`, `lsusb`, `dmesg -T`) and container sources via `docker exec`.
 - Added mock and evidence-bundle sources for every platform; bundle file names are `kextstat.txt`, `ioreg.txt`, `unified_log.json`, `modules.txt`, `lsusb.txt`, `dmesg.txt`.

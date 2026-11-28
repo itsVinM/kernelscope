@@ -2,7 +2,7 @@
 
 A focused driver-stack analyzer for the machine you actually use: **macOS**, **Linux**, and **containers**. It turns host evidence — loaded extensions/modules, device bindings, and driver logs — into a typed snapshot and a short list of findings.
 
-The repository is still named `scopedriver` from its earlier instrument-driver phase; the crate and binary are now `driveranalyzer`. The oscilloscope and debug backends were removed.
+The repository, crate, and binary are all named `driveranalyzer`. The repository was renamed from its earlier instrument-driver name `scopedriver`; GitHub redirects the old URL. The oscilloscope and debug backends were removed.
 
 ## What it does
 
