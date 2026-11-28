@@ -84,13 +84,15 @@ impl LabRunner {
             Some(InstrumentConfig::MockAnalyze { host }) => Ok(DriverAnalyzer::mock(
                 host.clone().unwrap_or_else(|| name.to_string()),
             )),
-            Some(InstrumentConfig::AnalyzeFiles { dir, platform, host }) => {
-                Ok(DriverAnalyzer::files(
-                    dir,
-                    host.clone().unwrap_or_else(|| name.to_string()),
-                    *platform,
-                ))
-            }
+            Some(InstrumentConfig::AnalyzeFiles {
+                dir,
+                platform,
+                host,
+            }) => Ok(DriverAnalyzer::files(
+                dir,
+                host.clone().unwrap_or_else(|| name.to_string()),
+                *platform,
+            )),
             None => Err(LabError::Config(format!("unknown instrument '{name}'"))),
         }
     }
@@ -142,7 +144,9 @@ impl LabRunner {
         let op = step_kind(step);
         let logs = finding_logs(instrument, op, &snapshot.findings);
         let data = match step {
-            Step::AnalyzeSummary { .. } => serde_json::to_value(snapshot).map_err(LabError::Json)?,
+            Step::AnalyzeSummary { .. } => {
+                serde_json::to_value(snapshot).map_err(LabError::Json)?
+            }
             Step::AnalyzeKexts { .. } => json!({
                 "host": snapshot.host,
                 "count": snapshot.kexts.len(),

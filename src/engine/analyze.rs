@@ -237,7 +237,15 @@ impl DriverSource for MacSource {
             SourceKey::IoRegistry => execute("ioreg", &["-p", "IOUSB", "-l", "-w0"]),
             SourceKey::UnifiedLog => execute(
                 "log",
-                &["show", "--style", "json", "--last", window, "--predicate", LOG_PREDICATE],
+                &[
+                    "show",
+                    "--style",
+                    "json",
+                    "--last",
+                    window,
+                    "--predicate",
+                    LOG_PREDICATE,
+                ],
             ),
             _ => Err(LabError::Analyze("source is not a macOS source".into())),
         }
@@ -331,8 +339,7 @@ impl DriverSource for FileSource {
             SourceKey::KernelLog => "dmesg.txt",
         };
         let path = self.dir.join(file);
-        fs::read_to_string(&path)
-            .map_err(|e| LabError::Analyze(format!("{}: {e}", path.display())))
+        fs::read_to_string(&path).map_err(|e| LabError::Analyze(format!("{}: {e}", path.display())))
     }
 }
 
@@ -387,9 +394,7 @@ impl DriverAnalyzer {
 
     pub fn mock(host: impl Into<String>) -> Self {
         Self {
-            source: Box::new(MockSource {
-                host: host.into(),
-            }),
+            source: Box::new(MockSource { host: host.into() }),
             platform: Platform::MacOS,
             window: "1h".to_string(),
             container: None,
@@ -398,9 +403,7 @@ impl DriverAnalyzer {
 
     pub fn mock_platform(host: impl Into<String>, platform: Platform) -> Self {
         Self {
-            source: Box::new(MockSource {
-                host: host.into(),
-            }),
+            source: Box::new(MockSource { host: host.into() }),
             platform,
             window: "1h".to_string(),
             container: None,
@@ -528,7 +531,10 @@ impl DriverAnalyzer {
                 severity: Severity::Warning,
                 code: "source_unavailable".to_string(),
                 target: source.name.clone(),
-                message: source.error.clone().unwrap_or_else(|| "source failed".into()),
+                message: source
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "source failed".into()),
             });
         }
         for record in &logs {
@@ -723,7 +729,11 @@ fn bindings_from_lsusb(text: &str) -> Vec<DriverBinding> {
         .filter_map(|line| {
             let id = line.split_once("ID ")?.1.split_whitespace().next()?;
             let (vendor_id, product_id) = id.split_once(':')?;
-            let product_name = line.split_once("ID ")?.1.split_once(' ').map(|(_, tail)| tail);
+            let product_name = line
+                .split_once("ID ")?
+                .1
+                .split_once(' ')
+                .map(|(_, tail)| tail);
             Some(DriverBinding {
                 object: line.trim().to_string(),
                 class: "usb".to_string(),
@@ -806,7 +816,8 @@ mod tests {
 
     #[test]
     fn parse_kextstat_ignores_short_rows() {
-        let text = "Index Refs Address Size Wired Name (Version) <Linked Against>\n1 0 0xff 1 2 short";
+        let text =
+            "Index Refs Address Size Wired Name (Version) <Linked Against>\n1 0 0xff 1 2 short";
         assert!(parse_kextstat(text).is_empty());
     }
 
@@ -842,7 +853,10 @@ mod tests {
         assert_eq!(bindings.len(), 2);
         assert_eq!(bindings[1].vendor_id.as_deref(), Some("1234"));
         assert_eq!(bindings[1].product_id.as_deref(), Some("5678"));
-        assert_eq!(bindings[1].product_name.as_deref(), Some("ScopeBridge Lab Interface"));
+        assert_eq!(
+            bindings[1].product_name.as_deref(),
+            Some("ScopeBridge Lab Interface")
+        );
     }
 
     #[test]
@@ -863,7 +877,10 @@ mod tests {
         assert_eq!(snapshot.kexts.len(), 3);
         assert_eq!(snapshot.bindings.len(), 3);
         assert_eq!(snapshot.logs.len(), 3);
-        assert!(snapshot.findings.iter().any(|f| f.code == "driver_log_error"));
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.code == "driver_log_error"));
     }
 
     #[test]
@@ -875,22 +892,21 @@ mod tests {
         assert_eq!(snapshot.modules.len(), 3);
         assert_eq!(snapshot.bindings.len(), 2);
         assert_eq!(snapshot.logs.len(), 2);
-        assert!(snapshot.findings.iter().any(|f| f.code == "driver_log_error"));
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.code == "driver_log_error"));
     }
 
     #[test]
     fn container_commands_use_docker_exec() {
-        let command = SourceKey::Modules.command(
-            "1h",
-            Platform::Container,
-            Some("lab-runner"),
-        );
+        let command = SourceKey::Modules.command("1h", Platform::Container, Some("lab-runner"));
         assert_eq!(command, "docker exec lab-runner cat /proc/modules");
     }
 
     #[test]
     fn reads_evidence_bundle() {
-        let dir = std::env::temp_dir().join("scopedriver-evidence-test");
+        let dir = std::env::temp_dir().join("driveranalyzer-evidence-test");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("kextstat.txt"), KEXTSTAT_MOCK).unwrap();
         fs::write(dir.join("ioreg.txt"), IOREG_MOCK).unwrap();

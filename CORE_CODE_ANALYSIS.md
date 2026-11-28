@@ -1,6 +1,6 @@
 # Core code analysis: `driveranalyzer`
 
-This document explains the implementation in the repository historically named `scopedriver`. The crate and binary are now `driveranalyzer`; the oscilloscope and low-level debug backends were removed. This is an architecture and reasoning guide, not a generated source listing.
+This document explains the `driveranalyzer` repository, renamed from its earlier instrument-driver phase as `scopedriver`. The oscilloscope and low-level debug backends were removed. This is an architecture and reasoning guide, not a generated source listing.
 
 ## 1. What the tool is
 
@@ -190,7 +190,7 @@ This makes the Linux/container story reproducible rather than dependent on whate
 | Decision | Why | Tradeoff |
 |---|---|---|
 | Analyzer-only | Matches hosts you can actually analyze; no scope or PCIe hardware needed | Loses the async SCPI/binary-waveform proof point (still in git history and `protocol_auditor_stm32`) |
-| Crate renamed, repo kept | Honest binary name, open PR URL and history preserved | `scopedriver` repo name needs a one-line explanation |
+| Crate, binary, and repo renamed together | Honest name everywhere; GitHub redirects the old URL | Old `scopedriver` links need updating |
 | Trait-object sources | One pipeline for local, container, mock, and replay | Slight dynamic dispatch cost, irrelevant next to process spawning |
 | Sync scenario runner | No concurrent protocol traffic | Not a model for high-throughput instrument polling |
 | Simple keyword findings | Deterministic and reviewable | Not a full diagnosis engine; deliberately narrow |

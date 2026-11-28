@@ -226,13 +226,15 @@ fn analyzer_handle(config: &LabConfig, name: &str) -> Result<DriverAnalyzer, Lab
         Some(InstrumentConfig::MockAnalyze { host }) => Ok(DriverAnalyzer::mock(
             host.clone().unwrap_or_else(|| name.to_string()),
         )),
-        Some(InstrumentConfig::AnalyzeFiles { dir, platform, host }) => {
-            Ok(DriverAnalyzer::files(
-                dir,
-                host.clone().unwrap_or_else(|| name.to_string()),
-                *platform,
-            ))
-        }
+        Some(InstrumentConfig::AnalyzeFiles {
+            dir,
+            platform,
+            host,
+        }) => Ok(DriverAnalyzer::files(
+            dir,
+            host.clone().unwrap_or_else(|| name.to_string()),
+            *platform,
+        )),
         None => Err(LabError::Config(format!("unknown instrument '{name}'"))),
     }
 }
@@ -479,9 +481,9 @@ fn records_csv(rows: &[Value]) -> Result<String, LabError> {
     let mut out = headers.join(",");
     out.push('\n');
     for row in rows {
-        let object = row.as_object().ok_or_else(|| {
-            LabError::Report("record is not an object".into())
-        })?;
+        let object = row
+            .as_object()
+            .ok_or_else(|| LabError::Report("record is not an object".into()))?;
         let cells = headers
             .iter()
             .map(|key| csv_cell(object.get(key).unwrap_or(&Value::Null)))
@@ -511,7 +513,9 @@ fn envelope_csv(value: &Value) -> Result<String, LabError> {
             return records_csv(rows);
         }
     }
-    Err(LabError::Report("no tabular data found for CSV output".into()))
+    Err(LabError::Report(
+        "no tabular data found for CSV output".into(),
+    ))
 }
 
 fn emit(
@@ -610,9 +614,8 @@ mod tests {
 
     #[test]
     fn parses_analyze_summary() {
-        let cli =
-            Cli::try_parse_from(["driveranalyzer", "analyze", "summary", "--format", "csv"])
-                .unwrap();
+        let cli = Cli::try_parse_from(["driveranalyzer", "analyze", "summary", "--format", "csv"])
+            .unwrap();
         match cli.command {
             Command::Analyze(args) => match args.command {
                 AnalyzeCommand::Summary { opts } => {
