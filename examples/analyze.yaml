@@ -1,0 +1,12 @@
+name: driver-stack-check
+steps:
+  - kind: analyze_summary
+    instrument: mockanalyze
+  - kind: analyze_kexts
+    instrument: mockanalyze
+  - kind: analyze_modules
+    instrument: mockanalyze
+  - kind: analyze_bindings
+    instrument: mockanalyze
+  - kind: analyze_logs
+    instrument: mockanalyze

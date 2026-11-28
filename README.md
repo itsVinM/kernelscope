@@ -1,69 +1,106 @@
-# scopedriver
+# driveranalyzer
 
-**Multi-brand oscilloscope driver in Rust.** One async TCP/SCPI driver that talks to 10 oscilloscope brands — auto-detects the make from the `*IDN?` reply, then speaks each brand's dialect from a declarative YAML command table.
+A focused driver-stack analyzer for the machine you actually use: **macOS**, **Linux**, and **containers**. It turns host evidence — loaded extensions/modules, device bindings, and driver logs — into a typed snapshot and a short list of findings.
 
-## Why
+The repository is still named `scopedriver` from its earlier instrument-driver phase; the crate and binary are now `driveranalyzer`. The oscilloscope and debug backends were removed.
 
-SCPI is the common wire protocol, but every vendor spells the commands differently — byte order, waveform formats, even which settings exist. This driver captures that knowledge once per brand in one YAML table, and the Rust code stays identical across instruments.
+## What it does
 
-## Build
+- Collects from local macOS (`kextstat`, `ioreg`, unified log), local Linux (`lsmod`, `lsusb`, `dmesg -T`), or a named container via `docker exec`.
+- Replays saved evidence bundles so a failure can be analyzed offline.
+- Uses an in-process mock fixture for hardware-free demos and CI.
+- Emits one typed JSON envelope with structured logs, plus YAML/CSV views.
+- Runs YAML scenarios and converts reports to Markdown or CSV.
 
-```bash
+Shared layers: YAML config, typed JSON envelope, structured logs, scenario runner, JSON/YAML/CSV reports. See [CORE_CODE_ANALYSIS.md](CORE_CODE_ANALYSIS.md) for the architecture walkthrough.
+
+## Build and test
+
+```sh
 cargo build --release
-# binary at target/release/scopedriver
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## CLI
 
-Everything is JSON out — pipe it to `jq` or `python -m json.tool`.
+```sh
+driveranalyzer devices --config examples/lab.yaml
 
-```bash
-# The multi-brand driver
-scopedriver brands                              # full driver table: 10 brands + command sets
-scopedriver brand-info RIGOL                    # one brand's complete SCPI command set
-scopedriver detect 192.168.1.15                 # auto-detect brand from *IDN?
-scopedriver query RIGOL 192.168.1.15 "*IDN?"    # send one SCPI query
-scopedriver waveform RIGOL 192.168.1.15 1       # one channel of samples
-scopedriver all-waveforms RIGOL 192.168.1.15    # all active channels as JSON
+driveranalyzer analyze sources --platform macos
+driveranalyzer analyze sources --platform linux
+driveranalyzer analyze sources --platform container --container lab-runner
 
-# No hardware? The built-in fake instrument drives the whole driver.
-scopedriver demo                                # detect + stream frames against the mock
+driveranalyzer analyze macos --window 1h --host macbook
+driveranalyzer analyze linux --window 24h --host lab-host
+driveranalyzer analyze container lab-runner --window 1h
+driveranalyzer analyze files ./bundle --platform linux --host lab-host
+driveranalyzer analyze demo --platform linux --format csv
+
+driveranalyzer analyze summary --instrument mockanalyze
+driveranalyzer analyze modules --instrument linux --config examples/lab.yaml
+driveranalyzer analyze bindings --instrument mockanalyze --format csv
+driveranalyzer analyze logs --instrument mockanalyze
 ```
 
-## Library usage
+`--window` accepts a number followed by `m`, `h`, or `d` (for example `1h`, `24h`). Invalid windows are rejected before any command runs.
 
-```rust
-use scopedriver::Oscilloscope;
+## Sources
 
-// Detect the brand, open the connection, read waveforms.
-let mut scope = Oscilloscope::from_ip("192.168.1.15", None, 5000).await?;
-let wf = scope.get_all_waveforms().await?;
+| Platform | Source | Command | Parsed into |
+|---|---|---|---|
+| macOS | `kexts` | `kextstat -kl` | `KextInfo` |
+| macOS | `ioreg` | `ioreg -p IOUSB -l -w0` | `DriverBinding` |
+| macOS | `unified_log` | `log show --style json --last <window> --predicate ...` | `LogRecord` |
+| Linux | `lsmod` | `lsmod` | `ModuleInfo` |
+| Linux | `lsusb` | `lsusb` | `DriverBinding` |
+| Linux | `kernel_log` | `dmesg -T` | `LogRecord` |
+| Container | `lsmod` | `docker exec <name> cat /proc/modules` | `ModuleInfo` |
+| Container | `lsusb` | `docker exec <name> cat /proc/bus/usb/devices` | `DriverBinding` |
+| Container | `kernel_log` | `docker exec <name> dmesg -T` | `LogRecord` |
 
-// Or inspect the driver table without touching hardware.
-for b in Oscilloscope::brand_table()? {
-    println!("{} — {} ({} commands)", b.brand, b.description, b.commands.len());
-}
+Snapshot fields: `host`, `platform`, `collected_at`, `window`, `sources`, `kexts`, `modules`, `bindings`, `logs`, `findings`.
+
+Finding codes: `source_unavailable`, `driver_log_error`, `driver_unbound`. CSV export writes `severity,code,target,message`; views without findings (such as `kexts` or `modules`) fall back to a generic record table.
+
+## Evidence bundles
+
+`analyze files <dir>` replays previously captured output. Save what a host produced and re-analyze it anywhere:
+
+```sh
+mkdir -p bundle
+# macOS
+kextstat -kl > bundle/kextstat.txt
+ioreg -p IOUSB -l -w0 > bundle/ioreg.txt
+/usr/bin/log show --style json --last 1h --predicate 'eventMessage CONTAINS[c] "driver"' > bundle/unified_log.json
+# Linux (or from a container with /proc mounted)
+lsmod > bundle/modules.txt
+lsusb > bundle/lsusb.txt
+dmesg -T > bundle/dmesg.txt
+
+driveranalyzer analyze files bundle --platform linux --host lab-host --out snapshot.json
 ```
 
-## Design
+`mockanalyze` uses the bundled fixture and needs no host. `analyze` reads the local machine.
 
-- `src/engine/oscilloscope.rs` — async SCPI over TCP: brand detection via `*IDN?`, per-brand settings/gettings dispatch, waveform capture (ASCII and SCPI binary blocks, per-brand endian)
-- `src/engine/oscilloscope.yaml` — the driver table: one entry per brand with description, default IP, `*IDN?` match pattern, byte endian, quirks, and 25+ SCPI command templates
-- `src/engine/mock.rs` — an in-process fake instrument (`*IDN?` + binary waveform), so the driver is testable and demo-able without hardware
-- `src/main.rs` — the JSON CLI
+## Docker
 
-**Supported brands:** Rohde & Schwarz, Tektronix, Keysight, Rigol, Yokogawa, Siglent, LeCroy, GW Instek, Prodigit, Owon
-
-## Adding a brand
-
-Add one YAML entry to `src/engine/oscilloscope.yaml`. The driver picks it up automatically — no Rust changes.
-
-## Testing
-
-```bash
-cargo test              # driver tests, including *IDN? detection against the mock
-cargo fmt --check
-cargo clippy -- -D warnings
+```sh
+docker compose build
+docker compose run --rm analyzer analyze files bundle --platform linux --host lab-host --format csv
+docker compose --profile container run --rm container-target analyze container lab-runner
 ```
 
-CI runs all three on push/PR (`.github/workflows/ci.yml`).
+The `container-target` service mounts the host Docker socket and CLI so `docker exec` works inside the analyzer container.
+
+## Scenario and reports
+
+```sh
+driveranalyzer run examples/analyze.yaml --out run.json
+driveranalyzer report run.json --format md --out run.md
+driveranalyzer report run.json --format csv --out findings.csv
+```
+
+## Design note
+
+Python remains the orchestration/reporting layer for characterization campaigns. This crate is the native, typed collection and parsing backend: safe/fast low-level evidence work with a stable JSON contract that Python can consume.

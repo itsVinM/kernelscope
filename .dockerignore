@@ -1,0 +1,7 @@
+.git/
+.github/
+.venv/
+target/
+bundle/
+*.md
+.DS_Store

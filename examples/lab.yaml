@@ -1,0 +1,25 @@
+schema_version: 1
+instruments:
+  analyze:
+    kind: analyze
+    platform: macos
+    window: 1h
+    host: localhost
+  linux:
+    kind: analyze
+    platform: linux
+    window: 1h
+    host: lab-host
+  container:
+    kind: analyze
+    platform: container
+    container: lab-runner
+    window: 1h
+  bundle:
+    kind: analyze_files
+    dir: ./bundle
+    platform: linux
+    host: lab-host
+  mockanalyze:
+    kind: mock_analyze
+    host: macbook-mock
