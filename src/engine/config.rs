@@ -4,65 +4,70 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::engine::analyze::Platform;
 use crate::engine::error::LabError;
 
-fn default_timeout() -> u64 {
-    5000
-}
-fn default_port() -> u16 {
-    5025
-}
-fn default_channels() -> Vec<u8> {
-    vec![1]
-}
 fn default_schema() -> u32 {
     1
+}
+fn default_window() -> String {
+    "1h".to_string()
+}
+fn default_platform() -> Platform {
+    Platform::MacOS
 }
 
 pub const DEFAULT_CONFIG: &str = r#"
 schema_version: 1
 instruments:
-  scope:
-    kind: scope
-    addr: 127.0.0.1
-    port: 5025
-    brand: RIGOL
-    channels: [1]
-    timeout_ms: 5000
-  debug:
-    kind: debug
-    addr: 127.0.0.1
-    port: 4001
-    timeout_ms: 2000
-  mockdebug:
-    kind: mock_debug
-    target: neorv-mock
+  analyze:
+    kind: analyze
+    platform: macos
+    window: 1h
+    host: localhost
+  linux:
+    kind: analyze
+    platform: linux
+    window: 1h
+    host: lab-host
+  container:
+    kind: analyze
+    platform: container
+    container: lab-runner
+    window: 1h
+  bundle:
+    kind: analyze_files
+    dir: ./bundle
+    platform: linux
+    host: lab-host
+  mockanalyze:
+    kind: mock_analyze
+    host: macbook-mock
 "#;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InstrumentConfig {
-    Scope {
-        addr: String,
-        #[serde(default = "default_port")]
-        port: u16,
+    Analyze {
+        #[serde(default = "default_platform")]
+        platform: Platform,
+        #[serde(default = "default_window")]
+        window: String,
         #[serde(default)]
-        brand: Option<String>,
-        #[serde(default = "default_channels")]
-        channels: Vec<u8>,
-        #[serde(default = "default_timeout")]
-        timeout_ms: u64,
-    },
-    Debug {
-        addr: String,
-        #[serde(default = "default_port")]
-        port: u16,
-        #[serde(default = "default_timeout")]
-        timeout_ms: u64,
-    },
-    MockDebug {
+        host: Option<String>,
         #[serde(default)]
-        target: Option<String>,
+        container: Option<String>,
+    },
+    MockAnalyze {
+        #[serde(default)]
+        host: Option<String>,
+    },
+    AnalyzeFiles {
+        dir: String,
+        #[serde(default = "default_platform")]
+        platform: Platform,
+        #[serde(default)]
+        host: Option<String>,
     },
 }
 
@@ -94,8 +99,10 @@ mod tests {
     fn parses_default_config() {
         let cfg = LabConfig::default_config().unwrap();
         assert_eq!(cfg.schema_version, 1);
-        assert!(cfg.instruments.contains_key("scope"));
-        assert!(cfg.instruments.contains_key("debug"));
-        assert!(cfg.instruments.contains_key("mockdebug"));
+        assert!(cfg.instruments.contains_key("analyze"));
+        assert!(cfg.instruments.contains_key("linux"));
+        assert!(cfg.instruments.contains_key("container"));
+        assert!(cfg.instruments.contains_key("bundle"));
+        assert!(cfg.instruments.contains_key("mockanalyze"));
     }
 }

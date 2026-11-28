@@ -1,44 +1,16 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use scopedriver::engine::config::{InstrumentConfig, LabConfig};
-use scopedriver::engine::debug::{
-    DebugClient, DebugHandle, DebugStatus, LogEvent, MockDebugTarget,
+use driveranalyzer::engine::analyze::{DriverAnalyzer, Finding, Platform, Severity};
+use driveranalyzer::engine::config::{InstrumentConfig, LabConfig};
+use driveranalyzer::engine::error::LabError;
+use driveranalyzer::engine::log::LogEvent;
+use driveranalyzer::engine::report::{
+    error_envelope, findings_csv, markdown_from_value, write_text, Envelope,
 };
-use scopedriver::engine::dialect::DialectTable;
-use scopedriver::engine::error::LabError;
-use scopedriver::engine::report::{
-    error_envelope, markdown_from_value, waveform_csv, write_text, Envelope,
-};
-use scopedriver::engine::scenario::LabRunner;
-use scopedriver::{MockScope, Oscilloscope, Scenario};
+use driveranalyzer::engine::scenario::LabRunner;
+use driveranalyzer::Scenario;
 use serde_json::{json, Value};
-use tokio::runtime::Runtime;
-
-fn rt() -> Runtime {
-    Runtime::new().expect("failed to create tokio runtime")
-}
-
-type WaveformCsv = (Vec<f64>, Vec<u8>, Vec<Vec<f64>>);
-
-fn parse_u64(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| e.to_string())
-    } else {
-        s.parse::<u64>().map_err(|e| e.to_string())
-    }
-}
-
-fn parse_u32(s: &str) -> Result<u32, String> {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|e| e.to_string())
-    } else {
-        s.parse::<u32>().map_err(|e| e.to_string())
-    }
-}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutputFormat {
@@ -53,10 +25,27 @@ enum ReportFormat {
     Csv,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PlatformArg {
+    Macos,
+    Linux,
+    Container,
+}
+
+impl From<PlatformArg> for Platform {
+    fn from(value: PlatformArg) -> Self {
+        match value {
+            PlatformArg::Macos => Self::MacOS,
+            PlatformArg::Linux => Self::Linux,
+            PlatformArg::Container => Self::Container,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
-    name = "scopedriver",
-    about = "Lab backend: multi-brand oscilloscope driver + low-level debug adapter"
+    name = "driveranalyzer",
+    about = "Driver-stack analyzer for macOS, Linux, and containers"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -65,16 +54,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List configured instruments
+    /// List configured analyzers
     Devices {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Oscilloscope backend
-    Scope(ScopeArgs),
-    /// Low-level debug backend
-    Debug(DebugArgs),
-    /// Run a YAML capture/debug scenario
+    /// Driver analyzer
+    Analyze(AnalyzeArgs),
+    /// Run a YAML analysis scenario
     Run {
         scenario: PathBuf,
         #[arg(long)]
@@ -95,112 +82,121 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
-struct ScopeArgs {
+struct AnalyzeArgs {
     #[command(subcommand)]
-    command: ScopeCommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum ScopeCommand {
-    /// List brands from the YAML dialect table
-    Brands,
-    /// Show one brand's SCPI command set
-    BrandInfo { brand: String },
-    /// Detect a brand from *IDN? on a TCP SCPI endpoint
-    Detect {
-        addr: String,
-        #[arg(long, default_value_t = 5025)]
-        port: u16,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    /// Send one SCPI query and print the reply
-    Query {
-        brand: String,
-        addr: String,
-        cmd: String,
-        #[arg(long, default_value_t = 5025)]
-        port: u16,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    /// Capture waveforms from selected channels
-    Capture {
-        brand: String,
-        addr: String,
-        #[arg(long, num_args = 1.., default_values_t = vec![1u8])]
-        channels: Vec<u8>,
-        #[arg(long, default_value_t = 5025)]
-        port: u16,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    /// Run against the in-process fake instrument (no hardware)
-    Demo {
-        #[arg(long, default_value_t = 250)]
-        interval_ms: u64,
-        #[arg(long, default_value_t = 20)]
-        frames: u64,
-    },
+    command: AnalyzeCommand,
 }
 
 #[derive(Debug, Args)]
-struct DebugArgs {
-    #[command(subcommand)]
-    command: DebugCommand,
+struct CollectArgs {
+    #[arg(long, default_value = "mockanalyze")]
+    instrument: String,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
-enum DebugCommand {
-    /// Show the JSON-lines debug probe contract
-    Protocol,
-    /// Read target status
-    Status {
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+enum AnalyzeCommand {
+    /// Show collector commands for a platform
+    Sources {
+        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        platform: PlatformArg,
         #[arg(long)]
-        config: Option<PathBuf>,
+        container: Option<String>,
     },
-    /// Read a 32-bit register
-    Read32 {
-        addr: String,
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+    /// Collect from the local macOS driver stack
+    Macos {
+        #[arg(long, default_value = "1h")]
+        window: String,
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
         #[arg(long)]
-        config: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
-    /// Write a 32-bit register
-    Write32 {
-        addr: String,
-        value: String,
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+    /// Collect from the local Linux driver stack
+    Linux {
+        #[arg(long, default_value = "1h")]
+        window: String,
+        #[arg(long, default_value = "localhost")]
+        host: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
         #[arg(long)]
-        config: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
-    /// Step the target
-    Step {
-        #[arg(default_value_t = 1)]
-        count: u64,
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+    /// Collect from a running container via docker exec
+    Container {
+        name: String,
+        #[arg(long, default_value = "1h")]
+        window: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
         #[arg(long)]
-        config: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
-    /// Halt the target
-    Halt {
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+    /// Replay a saved evidence bundle
+    Files {
+        dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        platform: PlatformArg,
+        #[arg(long, default_value = "bundle")]
+        host: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
         #[arg(long)]
-        config: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
-    /// Resume the target
-    Resume {
-        #[arg(long, default_value = "mockdebug")]
-        instrument: String,
+    /// Collect from the bundled fixture (no host required)
+    Demo {
+        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        platform: PlatformArg,
+        #[arg(long, default_value = "mock-host")]
+        host: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
         #[arg(long)]
-        config: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
+    /// Full snapshot from a configured analyzer
+    Summary {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+    /// Loaded kernel extensions (macOS)
+    Kexts {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+    /// Loaded kernel modules (Linux/container)
+    Modules {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+    /// Driver bindings from the device tree
+    Bindings {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+    /// Driver-related log records and findings
+    Logs {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AnalyzeView {
+    Summary,
+    Kexts,
+    Modules,
+    Bindings,
+    Logs,
 }
 
 fn load_config(path: Option<&Path>) -> Result<LabConfig, LabError> {
@@ -210,21 +206,33 @@ fn load_config(path: Option<&Path>) -> Result<LabConfig, LabError> {
     }
 }
 
-async fn debug_handle(config: &LabConfig, name: &str) -> Result<DebugHandle, LabError> {
+fn analyzer_handle(config: &LabConfig, name: &str) -> Result<DriverAnalyzer, LabError> {
     match config.instruments.get(name) {
-        Some(InstrumentConfig::MockDebug { target }) => Ok(DebugHandle::Mock(
-            MockDebugTarget::new(target.clone().unwrap_or_else(|| name.to_string())),
+        Some(InstrumentConfig::Analyze {
+            platform,
+            window,
+            host,
+            container,
+        }) => match platform {
+            Platform::MacOS => DriverAnalyzer::local(window.clone(), host.clone()),
+            Platform::Linux => DriverAnalyzer::linux(window.clone(), host.clone()),
+            Platform::Container => {
+                let name = container.clone().ok_or_else(|| {
+                    LabError::Config("container name is required for platform container".into())
+                })?;
+                DriverAnalyzer::container(name, window.clone())
+            }
+        },
+        Some(InstrumentConfig::MockAnalyze { host }) => Ok(DriverAnalyzer::mock(
+            host.clone().unwrap_or_else(|| name.to_string()),
         )),
-        Some(InstrumentConfig::Debug {
-            addr,
-            port,
-            timeout_ms,
-        }) => Ok(DebugHandle::Tcp(
-            DebugClient::connect(addr, *port, *timeout_ms).await?,
-        )),
-        Some(_) => Err(LabError::Config(format!(
-            "instrument '{name}' is not a debug target"
-        ))),
+        Some(InstrumentConfig::AnalyzeFiles { dir, platform, host }) => {
+            Ok(DriverAnalyzer::files(
+                dir,
+                host.clone().unwrap_or_else(|| name.to_string()),
+                *platform,
+            ))
+        }
         None => Err(LabError::Config(format!("unknown instrument '{name}'"))),
     }
 }
@@ -233,267 +241,277 @@ fn env(command: &str, target: &str, data: Value) -> Envelope<Value> {
     Envelope::ok(command, target, data)
 }
 
-async fn scope_command(cmd: ScopeCommand) -> Result<Envelope<Value>, LabError> {
-    let table = DialectTable::load()?;
-    match cmd {
-        ScopeCommand::Brands => {
-            let entries = table
-                .brands()
-                .iter()
-                .map(|b| {
-                    let info = table.brand_info(b).unwrap();
-                    json!({
-                        "brand": info.brand,
-                        "idn_pattern": info.idn_pattern,
-                        "endian": info.endian,
-                        "commands": info.commands.len(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(env(
-                "scope brands",
-                "dialect-table",
-                json!({ "default_port": table.default_port(), "brands": entries }),
-            ))
-        }
-        ScopeCommand::BrandInfo { brand } => {
-            let info = table.brand_info(&brand)?;
-            Ok(env(
-                "scope brand-info",
-                &brand,
-                serde_json::to_value(info).map_err(LabError::Json)?,
-            ))
-        }
-        ScopeCommand::Detect {
-            addr,
-            port,
-            timeout_ms,
-        } => {
-            let mut scope = Oscilloscope::new().with_timeout(timeout_ms);
-            scope.connect(&addr, Some(port)).await?;
-            let idn = scope.query("*IDN?").await;
-            scope.disconnect().await;
-            let idn = idn?;
-            let brand = table.detect(&idn)?;
-            Ok(env(
-                "scope detect",
-                &addr,
-                json!({ "idn": idn, "brand": brand }),
-            ))
-        }
-        ScopeCommand::Query {
-            brand,
-            addr,
-            cmd,
-            port,
-            timeout_ms,
-        } => {
-            let mut scope = Oscilloscope::new().with_timeout(timeout_ms);
-            scope.connect(&addr, Some(port)).await?;
-            let reply = scope.query(&cmd).await;
-            scope.disconnect().await;
-            let reply = reply?;
-            Ok(env(
-                "scope query",
-                &format!("{brand}@{addr}:{port}"),
-                json!({ "command": cmd, "reply": reply }),
-            ))
-        }
-        ScopeCommand::Capture {
-            brand,
-            addr,
-            channels,
-            port,
-            timeout_ms,
-        } => {
-            let mut scope = Oscilloscope::new().with_timeout(timeout_ms);
-            scope.connect(&addr, Some(port)).await?;
-            let wf = scope.get_all_waveforms(&channels).await;
-            scope.disconnect().await;
-            let wf = wf?;
-            Ok(env(
-                "scope capture",
-                &format!("{brand}@{addr}:{port}"),
-                json!({
-                    "time_axis": wf.time_axis,
-                    "data_matrix": wf.data_matrix,
-                    "channels": wf.channels,
-                    "failed": wf.failed,
-                    "sample_rate": wf.sample_rate,
-                }),
-            ))
-        }
-        ScopeCommand::Demo {
-            interval_ms,
-            frames,
-        } => {
-            let mock = MockScope::builder()
-                .active_channels(&[1u8, 2u8])
-                .build()
-                .await;
-            let mut scope = Oscilloscope::new().with_timeout(5000);
-            scope.connect(mock.addr(), Some(mock.port())).await?;
-            let idn = scope.query("*IDN?").await?;
-            let brand = table.detect(&idn)?;
-            let mut logs = Vec::new();
-            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
-            let mut captured = 0usize;
-            for frame in 1..=frames {
-                interval.tick().await;
-                let wf = scope.get_all_waveforms(&[1u8, 2u8]).await?;
-                captured = wf.time_axis.len();
-                logs.push(LogEvent::new(
-                    "info",
-                    "mock-scope",
-                    "demo-frame",
-                    format!(
-                        "frame {frame}: {} channels, {captured} samples/channel",
-                        wf.data_matrix.len()
-                    ),
-                ));
-            }
-            scope.disconnect().await;
-            mock.shutdown();
-            Ok(env(
-                "scope demo",
-                &brand,
-                json!({ "frames": frames, "samples_per_channel": captured }),
-            )
-            .with_logs(logs))
-        }
-    }
+fn finding_logs(target: &str, op: &str, findings: &[Finding]) -> Vec<LogEvent> {
+    findings
+        .iter()
+        .take(20)
+        .map(|finding| {
+            let level = match finding.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warn",
+                Severity::Info => "info",
+            };
+            LogEvent::new(level, target, op, &finding.message)
+        })
+        .collect()
 }
 
-async fn debug_command(cmd: DebugArgs) -> Result<Envelope<Value>, LabError> {
+fn snapshot_envelope(
+    analyzer: &DriverAnalyzer,
+    command: &str,
+    op: &str,
+    format: OutputFormat,
+    out: Option<PathBuf>,
+) -> Result<(Envelope<Value>, OutputFormat, Option<PathBuf>), LabError> {
+    let snapshot = analyzer.snapshot()?;
+    let host = snapshot.host.clone();
+    let logs = finding_logs(&host, op, &snapshot.findings);
+    let data = serde_json::to_value(snapshot).map_err(LabError::Json)?;
+    Ok((env(command, &host, data).with_logs(logs), format, out))
+}
+
+fn analyze_command(
+    cmd: AnalyzeArgs,
+) -> Result<(Envelope<Value>, OutputFormat, Option<PathBuf>), LabError> {
     match cmd.command {
-        DebugCommand::Protocol => Ok(env(
-            "debug protocol",
-            "json-lines",
-            json!({
-                "transport": "newline-delimited JSON over TCP",
-                "request": {
-                    "op": ["status", "read32", "write32", "step", "halt", "resume"],
-                    "addr": "u64, required for read32/write32",
-                    "value": "u32, required for write32",
-                    "count": "u64, optional for step",
-                },
-                "response": {
-                    "ok": "bool",
-                    "data": "JSON value",
-                    "error": "string when ok=false",
-                },
-            }),
-        )),
-        DebugCommand::Status { instrument, config } => {
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let status = handle.status().await;
-            let logs = handle.logs();
-            let status: DebugStatus = status?;
-            Ok(env(
-                "debug status",
-                &handle.target(),
-                serde_json::to_value(status).map_err(LabError::Json)?,
-            )
-            .with_logs(logs))
-        }
-        DebugCommand::Read32 {
-            addr,
-            instrument,
-            config,
+        AnalyzeCommand::Sources {
+            platform,
+            container,
         } => {
-            let addr = parse_u64(&addr).map_err(LabError::Debug)?;
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let value = handle.read32(addr).await;
-            let logs = handle.logs();
-            let value = value?;
-            Ok(env(
-                "debug read32",
-                &handle.target(),
-                json!({ "addr": addr, "value": value }),
-            )
-            .with_logs(logs))
+            let platform = Platform::from(platform);
+            let envelope = env(
+                "analyze sources",
+                "driver-stack",
+                json!({
+                    "platform": platform,
+                    "window": "number followed by m/h/d, e.g. 1h or 24h",
+                    "sources": DriverAnalyzer::sources(platform, container.as_deref()),
+                    "snapshot_fields": [
+                        "host", "platform", "collected_at", "window", "sources",
+                        "kexts", "modules", "bindings", "logs", "findings"
+                    ],
+                    "finding_codes": ["source_unavailable", "driver_log_error", "driver_unbound"],
+                    "evidence_files": [
+                        "kextstat.txt", "ioreg.txt", "unified_log.json",
+                        "modules.txt", "lsusb.txt", "dmesg.txt"
+                    ],
+                }),
+            );
+            Ok((envelope, OutputFormat::Json, None))
         }
-        DebugCommand::Write32 {
-            addr,
-            value,
-            instrument,
-            config,
-        } => {
-            let addr = parse_u64(&addr).map_err(LabError::Debug)?;
-            let value = parse_u32(&value).map_err(LabError::Debug)?;
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let result = handle.write32(addr, value).await;
-            let logs = handle.logs();
-            result?;
-            Ok(env(
-                "debug write32",
-                &handle.target(),
-                json!({ "addr": addr, "value": value }),
-            )
-            .with_logs(logs))
-        }
-        DebugCommand::Step {
-            count,
-            instrument,
-            config,
-        } => {
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let cycles = handle.step(count).await;
-            let logs = handle.logs();
-            let cycles = cycles?;
-            Ok(env(
-                "debug step",
-                &handle.target(),
-                json!({ "count": count, "cycles": cycles }),
-            )
-            .with_logs(logs))
-        }
-        DebugCommand::Halt { instrument, config } => {
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let result = handle.halt().await;
-            let logs = handle.logs();
-            result?;
-            Ok(env("debug halt", &handle.target(), json!({ "halted": true })).with_logs(logs))
-        }
-        DebugCommand::Resume { instrument, config } => {
-            let cfg = load_config(config.as_deref())?;
-            let mut handle = debug_handle(&cfg, &instrument).await?;
-            let result = handle.resume().await;
-            let logs = handle.logs();
-            result?;
-            Ok(env("debug resume", &handle.target(), json!({ "halted": false })).with_logs(logs))
-        }
+        AnalyzeCommand::Macos {
+            window,
+            host,
+            format,
+            out,
+        } => snapshot_envelope(
+            &DriverAnalyzer::local(window, Some(host))?,
+            "analyze macos",
+            "analyze_macos",
+            format,
+            out,
+        ),
+        AnalyzeCommand::Linux {
+            window,
+            host,
+            format,
+            out,
+        } => snapshot_envelope(
+            &DriverAnalyzer::linux(window, Some(host))?,
+            "analyze linux",
+            "analyze_linux",
+            format,
+            out,
+        ),
+        AnalyzeCommand::Container {
+            name,
+            window,
+            format,
+            out,
+        } => snapshot_envelope(
+            &DriverAnalyzer::container(name, window)?,
+            "analyze container",
+            "analyze_container",
+            format,
+            out,
+        ),
+        AnalyzeCommand::Files {
+            dir,
+            platform,
+            host,
+            format,
+            out,
+        } => snapshot_envelope(
+            &DriverAnalyzer::files(dir, host, platform.into()),
+            "analyze files",
+            "analyze_files",
+            format,
+            out,
+        ),
+        AnalyzeCommand::Demo {
+            platform,
+            host,
+            format,
+            out,
+        } => snapshot_envelope(
+            &DriverAnalyzer::mock_platform(host, platform.into()),
+            "analyze demo",
+            "analyze_demo",
+            format,
+            out,
+        ),
+        AnalyzeCommand::Summary { opts } => collect(opts, AnalyzeView::Summary),
+        AnalyzeCommand::Kexts { opts } => collect(opts, AnalyzeView::Kexts),
+        AnalyzeCommand::Modules { opts } => collect(opts, AnalyzeView::Modules),
+        AnalyzeCommand::Bindings { opts } => collect(opts, AnalyzeView::Bindings),
+        AnalyzeCommand::Logs { opts } => collect(opts, AnalyzeView::Logs),
     }
 }
 
-fn first_waveform(value: &Value) -> Option<WaveformCsv> {
-    let steps = value.get("data")?.get("steps")?.as_array()?;
-    for step in steps {
-        let data = step.get("data")?;
-        let time = data.get("time_axis")?.as_array()?;
-        let matrix = data.get("data_matrix")?.as_array()?;
-        let channels = data.get("channels")?.as_array()?;
-        let time = time.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>();
-        let matrix = matrix
-            .iter()
-            .filter_map(|c| c.as_array())
-            .map(|c| c.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let channels = channels
-            .iter()
-            .filter_map(|v| v.as_u64())
-            .map(|v| v as u8)
-            .collect();
-        if !time.is_empty() && !matrix.is_empty() {
-            return Some((time, channels, matrix));
+fn collect(
+    opts: CollectArgs,
+    view: AnalyzeView,
+) -> Result<(Envelope<Value>, OutputFormat, Option<PathBuf>), LabError> {
+    let (command, op) = match view {
+        AnalyzeView::Summary => ("analyze summary", "analyze_summary"),
+        AnalyzeView::Kexts => ("analyze kexts", "analyze_kexts"),
+        AnalyzeView::Modules => ("analyze modules", "analyze_modules"),
+        AnalyzeView::Bindings => ("analyze bindings", "analyze_bindings"),
+        AnalyzeView::Logs => ("analyze logs", "analyze_logs"),
+    };
+    let cfg = load_config(opts.config.as_deref())?;
+    let snapshot = analyzer_handle(&cfg, &opts.instrument)?.snapshot()?;
+    let host = snapshot.host.clone();
+    let logs = finding_logs(&host, op, &snapshot.findings);
+    let data = match view {
+        AnalyzeView::Summary => serde_json::to_value(snapshot).map_err(LabError::Json)?,
+        AnalyzeView::Kexts => json!({
+            "host": snapshot.host,
+            "count": snapshot.kexts.len(),
+            "kexts": snapshot.kexts,
+        }),
+        AnalyzeView::Modules => json!({
+            "host": snapshot.host,
+            "count": snapshot.modules.len(),
+            "modules": snapshot.modules,
+        }),
+        AnalyzeView::Bindings => json!({
+            "host": snapshot.host,
+            "count": snapshot.bindings.len(),
+            "bindings": snapshot.bindings,
+        }),
+        AnalyzeView::Logs => json!({
+            "host": snapshot.host,
+            "count": snapshot.logs.len(),
+            "logs": snapshot.logs,
+            "findings": snapshot.findings,
+        }),
+    };
+    Ok((
+        env(command, &host, data).with_logs(logs),
+        opts.format,
+        opts.out,
+    ))
+}
+
+fn push_findings(out: &mut Vec<Finding>, items: &[Value]) -> Result<(), LabError> {
+    for item in items {
+        out.push(serde_json::from_value(item.clone()).map_err(LabError::Json)?);
+    }
+    Ok(())
+}
+
+fn extract_findings(value: &Value) -> Result<Vec<Finding>, LabError> {
+    let mut out = Vec::new();
+    if let Some(items) = value.get("findings").and_then(Value::as_array) {
+        push_findings(&mut out, items)?;
+    }
+    if let Some(data) = value.get("data") {
+        if let Some(items) = data.get("findings").and_then(Value::as_array) {
+            push_findings(&mut out, items)?;
+        }
+        if let Some(steps) = data.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                if let Some(items) = step
+                    .get("data")
+                    .and_then(|d| d.get("findings"))
+                    .and_then(Value::as_array)
+                {
+                    push_findings(&mut out, items)?;
+                }
+            }
         }
     }
-    None
+    if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(items) = step
+                .get("data")
+                .and_then(|d| d.get("findings"))
+                .and_then(Value::as_array)
+            {
+                push_findings(&mut out, items)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn csv_cell(value: &Value) -> String {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    if text.chars().any(|c| matches!(c, ',' | '"' | '\n')) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+fn records_csv(rows: &[Value]) -> Result<String, LabError> {
+    let first = rows
+        .first()
+        .and_then(Value::as_object)
+        .ok_or_else(|| LabError::Report("no record objects to export".into()))?;
+    let mut headers = first.keys().cloned().collect::<Vec<_>>();
+    headers.sort();
+    let mut out = headers.join(",");
+    out.push('\n');
+    for row in rows {
+        let object = row.as_object().ok_or_else(|| {
+            LabError::Report("record is not an object".into())
+        })?;
+        let cells = headers
+            .iter()
+            .map(|key| csv_cell(object.get(key).unwrap_or(&Value::Null)))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&cells);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn envelope_csv(value: &Value) -> Result<String, LabError> {
+    let findings = extract_findings(value)?;
+    if !findings.is_empty() {
+        return findings_csv(&findings);
+    }
+    let data = value.get("data").unwrap_or(value);
+    for key in ["kexts", "modules", "bindings", "logs", "sources", "steps"] {
+        if let Some(rows) = data.get(key).and_then(Value::as_array) {
+            if !rows.is_empty() {
+                return records_csv(rows);
+            }
+        }
+    }
+    if let Some(rows) = data.as_array() {
+        if !rows.is_empty() {
+            return records_csv(rows);
+        }
+    }
+    Err(LabError::Report("no tabular data found for CSV output".into()))
 }
 
 fn emit(
@@ -504,11 +522,7 @@ fn emit(
     let value = serde_json::to_value(envelope).map_err(LabError::Json)?;
     let text = match format {
         OutputFormat::Yaml => envelope.to_yaml()?,
-        OutputFormat::Csv => {
-            let (time, channels, matrix) = first_waveform(&value)
-                .ok_or_else(|| LabError::Report("no waveform data found for CSV output".into()))?;
-            waveform_csv(&time, &channels, &matrix)?
-        }
+        OutputFormat::Csv => envelope_csv(&value)?,
         OutputFormat::Json => envelope.to_json()?,
     };
     match out {
@@ -520,7 +534,7 @@ fn emit(
     }
 }
 
-fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
+fn run(cli: Cli) -> Result<(), LabError> {
     match cli.command {
         Command::Devices { config } => {
             let cfg = load_config(config.as_deref())?;
@@ -530,9 +544,9 @@ fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
                 .into_iter()
                 .map(|name| {
                     let kind = match cfg.instruments.get(&name) {
-                        Some(InstrumentConfig::Scope { .. }) => "scope",
-                        Some(InstrumentConfig::Debug { .. }) => "debug",
-                        Some(InstrumentConfig::MockDebug { .. }) => "mock_debug",
+                        Some(InstrumentConfig::Analyze { .. }) => "analyze",
+                        Some(InstrumentConfig::MockAnalyze { .. }) => "mock_analyze",
+                        Some(InstrumentConfig::AnalyzeFiles { .. }) => "analyze_files",
                         None => "unknown",
                     };
                     json!({ "name": name, "kind": kind })
@@ -544,13 +558,9 @@ fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
                 None,
             )
         }
-        Command::Scope(args) => {
-            let result = r.block_on(scope_command(args.command))?;
-            emit(&result, OutputFormat::Json, None)
-        }
-        Command::Debug(args) => {
-            let result = r.block_on(debug_command(args))?;
-            emit(&result, OutputFormat::Json, None)
+        Command::Analyze(args) => {
+            let (result, format, out) = analyze_command(args)?;
+            emit(&result, format, out.as_deref())
         }
         Command::Run {
             scenario,
@@ -560,8 +570,7 @@ fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
         } => {
             let scenario = Scenario::from_file(&scenario)?;
             let cfg = load_config(config.as_deref())?;
-            let mut runner = LabRunner::new(cfg);
-            let result = r.block_on(runner.run(&scenario))?;
+            let result = LabRunner::new(cfg).run(&scenario)?;
             let envelope = env(
                 "run",
                 &scenario.name,
@@ -573,13 +582,8 @@ fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
             let text = std::fs::read_to_string(&input).map_err(|e| LabError::Io(e.to_string()))?;
             let value: Value = serde_json::from_str(&text).map_err(LabError::Json)?;
             let text = match format {
-                ReportFormat::Md => markdown_from_value("scopedriver report", &value)?,
-                ReportFormat::Csv => {
-                    let (time, channels, matrix) = first_waveform(&value).ok_or_else(|| {
-                        LabError::Report("no waveform data found for CSV output".into())
-                    })?;
-                    waveform_csv(&time, &channels, &matrix)?
-                }
+                ReportFormat::Md => markdown_from_value("driveranalyzer report", &value)?,
+                ReportFormat::Csv => envelope_csv(&value)?,
             };
             match out {
                 Some(path) => write_text(&path, &text),
@@ -594,9 +598,8 @@ fn run(cli: Cli, r: &Runtime) -> Result<(), LabError> {
 
 fn main() {
     let cli = Cli::parse();
-    let r = rt();
-    if let Err(e) = run(cli, &r) {
-        println!("{}", error_envelope("scopedriver", &e.to_string()));
+    if let Err(e) = run(cli) {
+        println!("{}", error_envelope("driveranalyzer", &e.to_string()));
         std::process::exit(1);
     }
 }
@@ -606,29 +609,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_scope_brands() {
-        let cli = Cli::try_parse_from(["scopedriver", "scope", "brands"]).unwrap();
-        assert!(matches!(cli.command, Command::Scope(_)));
-    }
-
-    #[test]
-    fn parses_debug_read32_with_hex() {
-        let cli = Cli::try_parse_from(["scopedriver", "debug", "read32", "0x80000000"]).unwrap();
+    fn parses_analyze_summary() {
+        let cli =
+            Cli::try_parse_from(["driveranalyzer", "analyze", "summary", "--format", "csv"])
+                .unwrap();
         match cli.command {
-            Command::Debug(args) => match args.command {
-                DebugCommand::Read32 { addr, .. } => {
-                    assert_eq!(parse_u64(&addr).unwrap(), 0x8000_0000);
+            Command::Analyze(args) => match args.command {
+                AnalyzeCommand::Summary { opts } => {
+                    assert_eq!(opts.instrument, "mockanalyze");
+                    assert!(matches!(opts.format, OutputFormat::Csv));
                 }
-                other => panic!("unexpected debug command: {other:?}"),
+                other => panic!("unexpected analyze command: {other:?}"),
             },
             other => panic!("unexpected command: {other:?}"),
         }
     }
 
     #[test]
-    fn parses_hex_and_decimal() {
-        assert_eq!(parse_u64("0x10").unwrap(), 16);
-        assert_eq!(parse_u64("32").unwrap(), 32);
-        assert_eq!(parse_u32("0xff").unwrap(), 255);
+    fn parses_container_command() {
+        let cli = Cli::try_parse_from([
+            "driveranalyzer",
+            "analyze",
+            "container",
+            "lab-runner",
+            "--window",
+            "24h",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Analyze(args) => match args.command {
+                AnalyzeCommand::Container { name, window, .. } => {
+                    assert_eq!(name, "lab-runner");
+                    assert_eq!(window, "24h");
+                }
+                other => panic!("unexpected analyze command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_findings_from_envelope() {
+        let value = json!({
+            "data": {
+                "findings": [
+                    {"severity": "error", "code": "driver_log_error", "target": "usb", "message": "failed"}
+                ]
+            }
+        });
+        let findings = extract_findings(&value).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "driver_log_error");
+    }
+
+    #[test]
+    fn csv_falls_back_to_records() {
+        let value = json!({
+            "data": { "bindings": [
+                {"class": "usb", "driver": "xhci_hcd", "object": "Bus 001"}
+            ] }
+        });
+        let csv = envelope_csv(&value).unwrap();
+        assert!(csv.starts_with("class,driver,object\n"));
     }
 }

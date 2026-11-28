@@ -1,0 +1,14 @@
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates kmod usbutils \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/driveranalyzer /usr/local/bin/driveranalyzer
+WORKDIR /work
+ENTRYPOINT ["driveranalyzer"]
+CMD ["--help"]

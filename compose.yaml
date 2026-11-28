@@ -1,0 +1,17 @@
+services:
+  analyzer:
+    build: .
+    working_dir: /work
+    volumes:
+      - ./bundle:/work/bundle:ro
+      - ./examples:/work/examples:ro
+
+  # Requires the host Docker CLI and socket. Use with --profile container.
+  container-target:
+    build: .
+    profiles: ["container"]
+    working_dir: /work
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - ./bundle:/work/bundle:ro

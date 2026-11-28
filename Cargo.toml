@@ -1,5 +1,5 @@
 [package]
-name = "scopedriver"
+name = "driveranalyzer"
 version = "0.1.0"
 edition = "2021"
 
@@ -7,7 +7,6 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 serde_json = "1"
-tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros", "sync", "signal"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 
