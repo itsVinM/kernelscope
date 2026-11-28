@@ -1,0 +1,17 @@
+schema_version: 1
+instruments:
+  scope:
+    kind: scope
+    addr: 127.0.0.1
+    port: 5025
+    brand: RIGOL
+    channels: [1]
+    timeout_ms: 5000
+  debug:
+    kind: debug
+    addr: 127.0.0.1
+    port: 4001
+    timeout_ms: 2000
+  mockdebug:
+    kind: mock_debug
+    target: neorv-mock

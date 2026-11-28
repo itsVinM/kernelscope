@@ -1,0 +1,14 @@
+name: mock-bringup
+steps:
+  - kind: debug_status
+    instrument: mockdebug
+  - kind: debug_read32
+    instrument: mockdebug
+    addr: 2147483648
+  - kind: debug_write32
+    instrument: mockdebug
+    addr: 2147483652
+    value: 3735928559
+  - kind: debug_step
+    instrument: mockdebug
+    count: 2

@@ -1,69 +1,63 @@
 # scopedriver
 
-**Multi-brand oscilloscope driver in Rust.** One async TCP/SCPI driver that talks to 10 oscilloscope brands — auto-detects the make from the `*IDN?` reply, then speaks each brand's dialect from a declarative YAML command table.
+A Rust lab backend with two composable backends behind one JSON CLI:
 
-## Why
+- **`scope`** — multi-brand SCPI oscilloscope driver with a YAML dialect table and in-process fake instrument.
+- **`debug`** — low-level NEORV/PCIe-style debug adapter. Real targets speak newline-delimited JSON over TCP; `mockdebug` is in-memory.
 
-SCPI is the common wire protocol, but every vendor spells the commands differently — byte order, waveform formats, even which settings exist. This driver captures that knowledge once per brand in one YAML table, and the Rust code stays identical across instruments.
+Shared layers: YAML device config, typed JSON envelope, structured logs, scenario runner, JSON/YAML/CSV reports.
 
-## Build
+## Build and test
 
-```bash
+```sh
 cargo build --release
-# binary at target/release/scopedriver
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## CLI
 
-Everything is JSON out — pipe it to `jq` or `python -m json.tool`.
+```sh
+scopedriver devices
+scopedriver scope brands
+scopedriver scope brand-info RIGOL
+scopedriver scope detect 192.168.1.15
+scopedriver scope query RIGOL 192.168.1.15 "*IDN?"
+scopedriver scope capture RIGOL 192.168.1.15 --channels 1 2
+scopedriver scope demo --frames 5
 
-```bash
-# The multi-brand driver
-scopedriver brands                              # full driver table: 10 brands + command sets
-scopedriver brand-info RIGOL                    # one brand's complete SCPI command set
-scopedriver detect 192.168.1.15                 # auto-detect brand from *IDN?
-scopedriver query RIGOL 192.168.1.15 "*IDN?"    # send one SCPI query
-scopedriver waveform RIGOL 192.168.1.15 1       # one channel of samples
-scopedriver all-waveforms RIGOL 192.168.1.15    # all active channels as JSON
-
-# No hardware? The built-in fake instrument drives the whole driver.
-scopedriver demo                                # detect + stream frames against the mock
+scopedriver debug protocol
+scopedriver debug status
+scopedriver debug read32 0x80000000
+scopedriver debug write32 0x80000000 0x1
+scopedriver debug step 4
+scopedriver debug halt
+scopedriver debug resume
 ```
 
-## Library usage
+## Scenario
 
-```rust
-use scopedriver::Oscilloscope;
-
-// Detect the brand, open the connection, read waveforms.
-let mut scope = Oscilloscope::from_ip("192.168.1.15", None, 5000).await?;
-let wf = scope.get_all_waveforms().await?;
-
-// Or inspect the driver table without touching hardware.
-for b in Oscilloscope::brand_table()? {
-    println!("{} — {} ({} commands)", b.brand, b.description, b.commands.len());
-}
+```sh
+scopedriver run examples/capture.yaml --out run.json
+scopedriver report run.json --format md --out run.md
 ```
 
-## Design
+## Debug probe wire contract
 
-- `src/engine/oscilloscope.rs` — async SCPI over TCP: brand detection via `*IDN?`, per-brand settings/gettings dispatch, waveform capture (ASCII and SCPI binary blocks, per-brand endian)
-- `src/engine/oscilloscope.yaml` — the driver table: one entry per brand with description, default IP, `*IDN?` match pattern, byte endian, quirks, and 25+ SCPI command templates
-- `src/engine/mock.rs` — an in-process fake instrument (`*IDN?` + binary waveform), so the driver is testable and demo-able without hardware
-- `src/main.rs` — the JSON CLI
+Request:
 
-**Supported brands:** Rohde & Schwarz, Tektronix, Keysight, Rigol, Yokogawa, Siglent, LeCroy, GW Instek, Prodigit, Owon
-
-## Adding a brand
-
-Add one YAML entry to `src/engine/oscilloscope.yaml`. The driver picks it up automatically — no Rust changes.
-
-## Testing
-
-```bash
-cargo test              # driver tests, including *IDN? detection against the mock
-cargo fmt --check
-cargo clippy -- -D warnings
+```json
+{"op":"read32","addr":2147483648}
 ```
 
-CI runs all three on push/PR (`.github/workflows/ci.yml`).
+Response:
+
+```json
+{"ok":true,"data":3735928559}
+```
+
+Ops: `status`, `read32`, `write32`, `step`, `halt`, `resume`.
+
+## Design note
+
+Python remains the orchestration/reporting layer. This crate is the native backend for safe/fast low-level I/O.

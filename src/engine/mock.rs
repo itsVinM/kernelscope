@@ -1,25 +1,9 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
-
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-/// A fake SCPI oscilloscope that speaks just enough RIGOL-flavoured SCPI for
-/// the driver to exercise its real wire path (`detect_brand`, `connect`,
-/// ASCII + binary waveform acquisition) — no hardware required.
-///
-/// ```no_run
-/// # async fn demo() {
-/// let mock = scopedriver::MockScope::start().await;
-/// let mut scope = scopedriver::Oscilloscope::from_ip(
-///     mock.addr(),
-///     Some(mock.port()),
-///     5000,
-/// ).await.unwrap();
-/// let wf = scope.get_all_waveforms().await.unwrap();
-/// # }
-/// ```
 pub struct MockScope {
     addr: String,
     port: u16,
@@ -75,8 +59,6 @@ impl MockScopeBuilder {
         }
         let sample_rate = self.sample_rate.unwrap_or(250_000.0);
         let n_samples = self.n_samples.unwrap_or(1024);
-        // Default to 5 full cycles per buffer so the demo shows a clean
-        // sine (and a clean FFT peak) instead of a partial-cycle blob.
         let base_freq = self
             .base_freq
             .unwrap_or(5.0 * sample_rate / n_samples as f64);
@@ -85,7 +67,9 @@ impl MockScopeBuilder {
             n_samples,
             base_freq,
             active,
-            idn: self.idn.unwrap_or_else(|| "RIGOL TECHNOLOGIES,DS1102E,CN1234,00.01.00".into()),
+            idn: self
+                .idn
+                .unwrap_or_else(|| "RIGOL TECHNOLOGIES,DS1102E,CN1234,00.01.00".into()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -100,16 +84,11 @@ impl MockScopeBuilder {
 
         let cfg = config.clone();
         let handle = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((sock, _)) => {
-                        let cfg = cfg.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_conn(sock, cfg).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((sock, _)) = listener.accept().await {
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    let _ = handle_conn(sock, cfg).await;
+                });
             }
         });
 
@@ -133,13 +112,11 @@ async fn handle_conn(mut sock: TcpStream, cfg: Arc<MockConfig>) -> std::io::Resu
         let reply: Option<Vec<u8>> = if l == "*idn?" {
             Some(cfg.idn.clone().into_bytes())
         } else if let Some(rest) = l.strip_prefix(":waveform:format") {
-            if rest.contains("ascii") {
-                mode = Mode::Ascii;
+            mode = if rest.contains("ascii") {
+                Mode::Ascii
             } else {
-                mode = Mode::Binary;
-            }
-            None
-        } else if l.starts_with(":system:language") {
+                Mode::Binary
+            };
             None
         } else if l.ends_with(":srate?") {
             Some(format!("{:.0}", cfg.sample_rate).into_bytes())
@@ -157,7 +134,6 @@ async fn handle_conn(mut sock: TcpStream, cfg: Arc<MockConfig>) -> std::io::Resu
                     .join(",")
                     .into_bytes(),
                 Mode::Binary => {
-                    // Raw SCPI binary block: `#<digits><length><data>`.
                     let mut out = Vec::new();
                     let bytes: Vec<u8> = samples
                         .iter()
@@ -182,7 +158,6 @@ async fn handle_conn(mut sock: TcpStream, cfg: Arc<MockConfig>) -> std::io::Resu
     Ok(())
 }
 
-/// Parse `:CHANnel{ch}:...` or `:WAVeform:DATA? {ch}` style requests.
 fn parse_channel(line: &str, marker: &str) -> Option<u8> {
     if let Some(idx) = line.find(marker) {
         let before = &line[..idx];
@@ -192,7 +167,6 @@ fn parse_channel(line: &str, marker: &str) -> Option<u8> {
                 return Some(ch);
             }
         }
-        // `:waveform:data? 1` — number after the marker.
         if let Some(rest) = line[idx + marker.len()..].trim().chars().next() {
             if let Some(ch) = rest.to_digit(10) {
                 let ch = ch as u8;
@@ -215,16 +189,12 @@ fn waveform(cfg: &MockConfig, ch: u8) -> Vec<f64> {
 }
 
 impl MockScope {
-    /// Start a mock with default settings (RIGOL IDN, 1024 samples,
-    /// channel 1 active, 100 Hz base tone at 250 kS/s).
     pub async fn start() -> MockScope {
         MockScope::builder().build().await
     }
-
     pub fn builder() -> MockScopeBuilder {
         MockScopeBuilder::default()
     }
-
     pub fn addr(&self) -> &str {
         &self.addr
     }
@@ -234,8 +204,6 @@ impl MockScope {
     pub fn endpoint(&self) -> String {
         format!("{}:{}", self.addr, self.port)
     }
-
-    /// Stop the accept loop.
     pub fn shutdown(&self) {
         self.handle.abort();
     }
