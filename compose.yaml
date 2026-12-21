@@ -1,6 +1,8 @@
 services:
   analyzer:
-    build: .
+    build:
+      context: .
+      dockerfile: container/Dockerfile
     working_dir: /work
     volumes:
       - ./bundle:/work/bundle:ro
@@ -8,7 +10,9 @@ services:
 
   # Requires the host Docker CLI and socket. Use with --profile container.
   container-target:
-    build: .
+    build:
+      context: .
+      dockerfile: container/Dockerfile
     profiles: ["container"]
     working_dir: /work
     volumes:

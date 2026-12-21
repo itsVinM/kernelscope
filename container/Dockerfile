@@ -4,7 +4,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Makefile ./
-COPY c ./c
+COPY include ./include
+COPY src ./src
 RUN make
 
 FROM debian:bookworm-slim
