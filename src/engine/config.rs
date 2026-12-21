@@ -8,28 +8,35 @@ use crate::engine::analyze::Platform;
 use crate::engine::error::LabError;
 
 fn default_schema() -> u32 {
-    1
+    2
 }
 fn default_window() -> String {
     "1h".to_string()
 }
 fn default_platform() -> Platform {
-    Platform::MacOS
+    Platform::Linux
 }
 
 pub const DEFAULT_CONFIG: &str = r#"
-schema_version: 1
+schema_version: 2
 instruments:
   analyze:
     kind: analyze
-    platform: macos
+    platform: linux
     window: 1h
     host: localhost
+    native: true
   linux:
     kind: analyze
     platform: linux
     window: 1h
     host: lab-host
+  linux_native:
+    kind: analyze
+    platform: linux
+    window: 1h
+    host: lab-host
+    native: true
   container:
     kind: analyze
     platform: container
@@ -42,7 +49,7 @@ instruments:
     host: lab-host
   mockanalyze:
     kind: mock_analyze
-    host: macbook-mock
+    host: mock-host
 "#;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +64,9 @@ pub enum InstrumentConfig {
         host: Option<String>,
         #[serde(default)]
         container: Option<String>,
+        /// Use the native C collector instead of shelling out.
+        #[serde(default)]
+        native: bool,
     },
     MockAnalyze {
         #[serde(default)]
@@ -98,11 +108,29 @@ mod tests {
     #[test]
     fn parses_default_config() {
         let cfg = LabConfig::default_config().unwrap();
-        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.schema_version, 2);
         assert!(cfg.instruments.contains_key("analyze"));
         assert!(cfg.instruments.contains_key("linux"));
+        assert!(cfg.instruments.contains_key("linux_native"));
         assert!(cfg.instruments.contains_key("container"));
         assert!(cfg.instruments.contains_key("bundle"));
         assert!(cfg.instruments.contains_key("mockanalyze"));
+    }
+
+    #[test]
+    fn native_flag_defaults_to_false() {
+        let cfg = LabConfig::from_yaml(
+            r#"
+instruments:
+  linux:
+    kind: analyze
+    platform: linux
+"#,
+        )
+        .unwrap();
+        match cfg.instruments.get("linux") {
+            Some(InstrumentConfig::Analyze { native, .. }) => assert!(!native),
+            other => panic!("unexpected instrument: {other:?}"),
+        }
     }
 }
