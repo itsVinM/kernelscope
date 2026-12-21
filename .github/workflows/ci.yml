@@ -8,10 +8,20 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# GitHub does not host a Rocky Linux runner image, so both jobs execute inside
+# a `rockylinux:9` container on the hosted Ubuntu runner. If you have a
+# self-hosted Rocky Linux runner, replace `runs-on: ubuntu-latest` with
+# `runs-on: [self-hosted, rocky-linux]` and drop the `container:` line.
 jobs:
   rust:
     runs-on: ubuntu-latest
+    container: rockylinux:9
     steps:
+      - name: Install base toolchain
+        # curl-minimal is already present in the Rocky image and conflicts
+        # with the full curl package, so it is intentionally not installed.
+        run: dnf install -y --setopt=install_weak_deps=False git gcc gcc-c++ make tar gzip ca-certificates
+
       - uses: actions/checkout@v4
 
       - name: Install Rust stable
@@ -26,13 +36,45 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-rocky9-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Format check
         run: cargo fmt --check
 
-      - name: Clippy
-        run: cargo clippy -- -D warnings
+      - name: Clippy (shell-out build)
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test
+      - name: Test (shell-out build)
         run: cargo test
+
+  native:
+    runs-on: ubuntu-latest
+    container: rockylinux:9
+    steps:
+      - name: Install base toolchain and libclang
+        run: |
+          dnf install -y --setopt=install_weak_deps=False git gcc gcc-c++ make tar gzip ca-certificates
+          # On Rocky 9, clang-devel provides the libclang.so that bindgen links.
+          dnf install -y --setopt=install_weak_deps=False clang clang-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rocky9-native-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Clippy (native C collector)
+        run: cargo clippy --features native --all-targets -- -D warnings
+
+      - name: Test (native C collector)
+        run: cargo test --features native

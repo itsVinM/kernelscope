@@ -1,0 +1,19 @@
+[package]
+name = "da-collector-sys"
+version = "0.2.0"
+edition = "2021"
+links = "da_collector"
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+bindgen = "0.71"
+
+[features]
+default = []
+# Link libudev and enable the libudev enumeration collector.
+udev = []
+# Link libbpf and enable the eBPF ring-buffer collector.
+ebpf = []

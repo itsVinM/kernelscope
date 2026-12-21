@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::engine::error::LabError;
+#[cfg(feature = "native")]
+use crate::engine::native;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -16,39 +17,10 @@ fn now() -> u64 {
         .as_secs()
 }
 
-const KEXT_COMMAND: &str = "kextstat -kl";
-const IOREG_COMMAND: &str = "ioreg -p IOUSB -l -w0";
-const LOG_PREDICATE: &str =
-    "eventMessage CONTAINS[c] \"driver\" OR eventMessage CONTAINS[c] \"kext\" OR eventMessage CONTAINS[c] \"USB\"";
 const LSMOD_COMMAND: &str = "lsmod";
 const LSUSB_COMMAND: &str = "lsusb";
+const LSPCI_COMMAND: &str = "lspci -Dnnk";
 const DMESG_COMMAND: &str = "dmesg -T";
-
-const KEXTSTAT_MOCK: &str = r#"Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>
-   42    1 0xffffff7f81000000 0x10000    0x10000    com.apple.driver.usb.IOUSBHostHIDDevice (1.0.0) 1111 <com.apple.iokit.IOUSBHostFamily>
-   43    0 0xffffff7f81010000 0x8000     0x8000     com.example.driver.ScopeBridge (2.3.1) 2222 <com.apple.iokit.IOUSBHostFamily>
-   44    2 0xffffff7f81020000 0x4000     0x4000     com.apple.iokit.IOUSBHostFamily (1.12.0) 3333 <com.apple.kpi.iokit>
-"#;
-
-const IOREG_MOCK: &str = r#"+-o AppleUSBXHCI@00000000  <class AppleUSBXHCI, id 0x100000123, registered, matched, active>
-  "IOClass" = "AppleUSBXHCI"
-  "IOMatchCategory" = "AppleUSBXHCI"
-+-o USB3.0 Hub@01200000  <class IOUSBHostHub, id 0x100000456, registered, matched, active>
-  "IOClass" = "IOUSBHostHub"
-  "idVendor" = 0x05ac (2222)
-+-o ScopeBridge@01300000  <class IOUSBHostDevice, id 0x100000789, registered, matched, active>
-  "IOClass" = "IOUSBHostDevice"
-  "idVendor" = 0x1234 (4660)
-  "idProduct" = 0x5678 (22136)
-  "USB Product Name" = "ScopeBridge"
-  "IOClass" = "com.example.driver.ScopeBridge"
-"#;
-
-const LOG_MOCK: &str = r#"[
-  {"timestamp":"2026-11-28 10:12:00.123456+0100","process":"kernel","subsystem":"com.apple.driver.usb","category":"Driver","eventMessage":"IOUSBHostDevice driver failed to match"},
-  {"timestamp":"2026-11-28 10:12:03.900000+0100","process":"ScopeBridgeAgent","subsystem":"com.example.driver.ScopeBridge","category":"default","eventMessage":"device disconnected unexpectedly"},
-  {"timestamp":"2026-11-28 10:13:11.000000+0100","process":"kernel","subsystem":"com.apple.iokit.IOUSBHostFamily","category":"default","eventMessage":"link established"}
-]"#;
 
 const LSMOD_MOCK: &str = r#"Module                  Size  Used by
 usbcore               356352  1 xhci_hcd
@@ -60,67 +32,73 @@ const LSUSB_MOCK: &str = r#"Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.
 Bus 001 Device 003: ID 1234:5678 ScopeBridge Lab Interface
 "#;
 
+const LSPCI_MOCK: &str = r#"0000:00:14.0 USB controller [0c03]: Intel Corporation Sunrise Point-LP USB 3.0 xHCI Controller [8086:9ded]
+	Kernel driver in use: xhci_hcd
+0000:00:1f.6 Ethernet controller [0200]: Intel Corporation Ethernet Connection I219-V [8086:1570]
+	Kernel driver in use: e1000e
+0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation TU117M [10de:1f91]
+"#;
+
 const DMESG_MOCK: &str = r#"[Mon Nov 28 10:12:00 2026] usb 1-1: driver failed to bind
 [Mon Nov 28 10:12:05 2026] usb 1-1: new device detected
+"#;
+
+#[cfg(test)]
+const USB_DEVICES_PROC_MOCK: &str = r#"T:  Bus=01 Lev=01 Prnt=01 Port=00 Cnt=01 Dev#=  3 Spd=480  MxCh= 0
+D:  Ver= 2.00 Cls=00(>ifc ) Sub=00 Prot=00 MxPS=64 #Cfgs=  1
+P:  Vendor=1234 ProdID=5678 Rev= 1.00
+S:  Manufacturer=ScopeBridge
+S:  Product=ScopeBridge Lab Interface
 "#;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
-    MacOS,
     Linux,
     Container,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKey {
-    Kexts,
-    IoRegistry,
-    UnifiedLog,
     Modules,
     UsbDevices,
+    PciDevices,
     KernelLog,
 }
 
 impl SourceKey {
     fn label(self) -> &'static str {
         match self {
-            Self::Kexts => "kextstat",
-            Self::IoRegistry => "ioreg",
-            Self::UnifiedLog => "unified_log",
             Self::Modules => "lsmod",
             Self::UsbDevices => "lsusb",
+            Self::PciDevices => "lspci",
             Self::KernelLog => "kernel_log",
         }
     }
 
-    fn command(self, window: &str, platform: Platform, container: Option<&str>) -> String {
+    fn command(self, _window: &str, platform: Platform, container: Option<&str>) -> String {
         match self {
-            Self::Kexts => KEXT_COMMAND.to_string(),
-            Self::IoRegistry => IOREG_COMMAND.to_string(),
-            Self::UnifiedLog => {
-                format!("log show --style json --last {window} --predicate '{LOG_PREDICATE}'")
-            }
             Self::Modules => match platform {
                 Platform::Container => format!(
                     "docker exec {} cat /proc/modules",
                     container.unwrap_or("<container>")
                 ),
-                _ => LSMOD_COMMAND.to_string(),
+                Platform::Linux => LSMOD_COMMAND.to_string(),
             },
             Self::UsbDevices => match platform {
                 Platform::Container => format!(
                     "docker exec {} cat /proc/bus/usb/devices",
                     container.unwrap_or("<container>")
                 ),
-                _ => LSUSB_COMMAND.to_string(),
+                Platform::Linux => LSUSB_COMMAND.to_string(),
             },
+            Self::PciDevices => LSPCI_COMMAND.to_string(),
             Self::KernelLog => match platform {
                 Platform::Container => format!(
                     "docker exec {} dmesg -T",
                     container.unwrap_or("<container>")
                 ),
-                _ => DMESG_COMMAND.to_string(),
+                Platform::Linux => DMESG_COMMAND.to_string(),
             },
         }
     }
@@ -137,15 +115,6 @@ pub struct SourceStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct KextInfo {
-    pub name: String,
-    pub version: String,
-    pub refs: u32,
-    pub index: u32,
-    pub linked_against: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModuleInfo {
     pub name: String,
     pub size: u64,
@@ -156,6 +125,7 @@ pub struct ModuleInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriverBinding {
     pub object: String,
+    pub bus: String,
     pub class: String,
     pub driver: String,
     pub vendor_id: Option<String>,
@@ -188,6 +158,48 @@ pub struct Finding {
     pub message: String,
 }
 
+/// Typed node in the correlated driver-stack graph.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Module,
+    UsbDevice,
+    PciDevice,
+    Driver,
+    Subsystem,
+    Kernel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Binds,
+    DependsOn,
+    Mentions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphNode {
+    pub id: String,
+    pub kind: NodeKind,
+    pub label: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub attrs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriverGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriverSnapshot {
     pub host: String,
@@ -195,16 +207,27 @@ pub struct DriverSnapshot {
     pub collected_at: u64,
     pub window: String,
     pub sources: Vec<SourceStatus>,
-    pub kexts: Vec<KextInfo>,
     pub modules: Vec<ModuleInfo>,
     pub bindings: Vec<DriverBinding>,
     pub logs: Vec<LogRecord>,
     pub findings: Vec<Finding>,
+    pub graph: DriverGraph,
+}
+
+/// Typed payload returned by a source. The shell-out, bundle, mock, and
+/// native C backends all converge on these records, so the engine never
+/// needs to know how a source was collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Collected {
+    Modules(Vec<ModuleInfo>),
+    Usb(Vec<DriverBinding>),
+    Pci(Vec<DriverBinding>),
+    KernelLog(Vec<LogRecord>),
 }
 
 pub trait DriverSource: Send + std::fmt::Debug {
     fn host(&self) -> &str;
-    fn run(&self, key: SourceKey, window: &str) -> Result<String, LabError>;
+    fn collect(&self, key: SourceKey) -> Result<Collected, LabError>;
 }
 
 fn execute(program: &str, args: &[&str]) -> Result<String, LabError> {
@@ -222,37 +245,6 @@ fn execute(program: &str, args: &[&str]) -> Result<String, LabError> {
 }
 
 #[derive(Debug)]
-struct MacSource {
-    host: String,
-}
-
-impl DriverSource for MacSource {
-    fn host(&self) -> &str {
-        &self.host
-    }
-
-    fn run(&self, key: SourceKey, window: &str) -> Result<String, LabError> {
-        match key {
-            SourceKey::Kexts => execute("kextstat", &["-kl"]),
-            SourceKey::IoRegistry => execute("ioreg", &["-p", "IOUSB", "-l", "-w0"]),
-            SourceKey::UnifiedLog => execute(
-                "log",
-                &[
-                    "show",
-                    "--style",
-                    "json",
-                    "--last",
-                    window,
-                    "--predicate",
-                    LOG_PREDICATE,
-                ],
-            ),
-            _ => Err(LabError::Analyze("source is not a macOS source".into())),
-        }
-    }
-}
-
-#[derive(Debug)]
 struct LinuxSource {
     host: String,
 }
@@ -262,12 +254,20 @@ impl DriverSource for LinuxSource {
         &self.host
     }
 
-    fn run(&self, key: SourceKey, _window: &str) -> Result<String, LabError> {
+    fn collect(&self, key: SourceKey) -> Result<Collected, LabError> {
         match key {
-            SourceKey::Modules => execute("lsmod", &[]),
-            SourceKey::UsbDevices => execute("lsusb", &[]),
-            SourceKey::KernelLog => execute("dmesg", &["-T"]),
-            _ => Err(LabError::Analyze("source is not a Linux source".into())),
+            SourceKey::Modules => Ok(Collected::Modules(parse_modules(&execute("lsmod", &[])?))),
+            SourceKey::UsbDevices => {
+                Ok(Collected::Usb(bindings_from_lsusb(&execute("lsusb", &[])?)))
+            }
+            SourceKey::PciDevices => Ok(Collected::Pci(bindings_from_lspci(&execute(
+                "lspci",
+                &["-Dnnk"],
+            )?))),
+            SourceKey::KernelLog => Ok(Collected::KernelLog(parse_dmesg(&execute(
+                "dmesg",
+                &["-T"],
+            )?))),
         }
     }
 }
@@ -277,21 +277,34 @@ struct ContainerSource {
     name: String,
 }
 
+impl ContainerSource {
+    fn run(&self, inner: &[&str]) -> Result<String, LabError> {
+        let mut args = vec!["exec", self.name.as_str()];
+        args.extend_from_slice(inner);
+        execute("docker", &args)
+    }
+}
+
 impl DriverSource for ContainerSource {
     fn host(&self) -> &str {
         &self.name
     }
 
-    fn run(&self, key: SourceKey, _window: &str) -> Result<String, LabError> {
-        let inner: &[&str] = match key {
-            SourceKey::Modules => &["cat", "/proc/modules"],
-            SourceKey::UsbDevices => &["cat", "/proc/bus/usb/devices"],
-            SourceKey::KernelLog => &["dmesg", "-T"],
-            _ => return Err(LabError::Analyze("source is not a container source".into())),
-        };
-        let mut args = vec!["exec", self.name.as_str()];
-        args.extend_from_slice(inner);
-        execute("docker", &args)
+    fn collect(&self, key: SourceKey) -> Result<Collected, LabError> {
+        match key {
+            SourceKey::Modules => Ok(Collected::Modules(parse_modules(
+                &self.run(&["cat", "/proc/modules"])?,
+            ))),
+            SourceKey::UsbDevices => Ok(Collected::Usb(parse_usb_devices_proc(
+                &self.run(&["cat", "/proc/bus/usb/devices"])?,
+            ))),
+            SourceKey::KernelLog => Ok(Collected::KernelLog(parse_dmesg(
+                &self.run(&["dmesg", "-T"])?,
+            ))),
+            SourceKey::PciDevices => Err(LabError::Analyze(
+                "pci source is not supported in containers".into(),
+            )),
+        }
     }
 }
 
@@ -305,16 +318,14 @@ impl DriverSource for MockSource {
         &self.host
     }
 
-    fn run(&self, key: SourceKey, _window: &str) -> Result<String, LabError> {
-        let text = match key {
-            SourceKey::Kexts => KEXTSTAT_MOCK,
-            SourceKey::IoRegistry => IOREG_MOCK,
-            SourceKey::UnifiedLog => LOG_MOCK,
-            SourceKey::Modules => LSMOD_MOCK,
-            SourceKey::UsbDevices => LSUSB_MOCK,
-            SourceKey::KernelLog => DMESG_MOCK,
+    fn collect(&self, key: SourceKey) -> Result<Collected, LabError> {
+        let collected = match key {
+            SourceKey::Modules => Collected::Modules(parse_modules(LSMOD_MOCK)),
+            SourceKey::UsbDevices => Collected::Usb(bindings_from_lsusb(LSUSB_MOCK)),
+            SourceKey::PciDevices => Collected::Pci(bindings_from_lspci(LSPCI_MOCK)),
+            SourceKey::KernelLog => Collected::KernelLog(parse_dmesg(DMESG_MOCK)),
         };
-        Ok(text.to_string())
+        Ok(collected)
     }
 }
 
@@ -324,22 +335,36 @@ struct FileSource {
     dir: PathBuf,
 }
 
+impl FileSource {
+    fn read(&self, file: &str) -> Result<String, LabError> {
+        let path = self.dir.join(file);
+        fs::read_to_string(&path).map_err(|e| LabError::Analyze(format!("{}: {e}", path.display())))
+    }
+}
+
 impl DriverSource for FileSource {
     fn host(&self) -> &str {
         &self.host
     }
 
-    fn run(&self, key: SourceKey, _window: &str) -> Result<String, LabError> {
-        let file = match key {
-            SourceKey::Kexts => "kextstat.txt",
-            SourceKey::IoRegistry => "ioreg.txt",
-            SourceKey::UnifiedLog => "unified_log.json",
-            SourceKey::Modules => "modules.txt",
-            SourceKey::UsbDevices => "lsusb.txt",
-            SourceKey::KernelLog => "dmesg.txt",
-        };
-        let path = self.dir.join(file);
-        fs::read_to_string(&path).map_err(|e| LabError::Analyze(format!("{}: {e}", path.display())))
+    fn collect(&self, key: SourceKey) -> Result<Collected, LabError> {
+        match key {
+            SourceKey::Modules => Ok(Collected::Modules(parse_modules(
+                &self.read("modules.txt")?,
+            ))),
+            SourceKey::UsbDevices => {
+                let text = self.read("lsusb.txt")?;
+                if text.lines().any(|line| line.starts_with("T:")) {
+                    Ok(Collected::Usb(parse_usb_devices_proc(&text)))
+                } else {
+                    Ok(Collected::Usb(bindings_from_lsusb(&text)))
+                }
+            }
+            SourceKey::PciDevices => Ok(Collected::Pci(bindings_from_lspci(
+                &self.read("lspci.txt")?,
+            ))),
+            SourceKey::KernelLog => Ok(Collected::KernelLog(parse_dmesg(&self.read("dmesg.txt")?))),
+        }
     }
 }
 
@@ -351,22 +376,27 @@ pub struct DriverAnalyzer {
     container: Option<String>,
 }
 
-/// Kept for callers that only analyze the local MacBook.
-pub type MacAnalyzer = DriverAnalyzer;
+const LINUX_KEYS: &[SourceKey] = &[
+    SourceKey::Modules,
+    SourceKey::UsbDevices,
+    SourceKey::PciDevices,
+    SourceKey::KernelLog,
+];
+
+const CONTAINER_KEYS: &[SourceKey] = &[
+    SourceKey::Modules,
+    SourceKey::UsbDevices,
+    SourceKey::KernelLog,
+];
+
+fn source_keys(platform: Platform) -> &'static [SourceKey] {
+    match platform {
+        Platform::Linux => LINUX_KEYS,
+        Platform::Container => CONTAINER_KEYS,
+    }
+}
 
 impl DriverAnalyzer {
-    pub fn local(window: impl Into<String>, host: Option<String>) -> Result<Self, LabError> {
-        let window = validate_window(window.into())?;
-        Ok(Self {
-            source: Box::new(MacSource {
-                host: host.unwrap_or_else(|| "localhost".to_string()),
-            }),
-            platform: Platform::MacOS,
-            window,
-            container: None,
-        })
-    }
-
     pub fn linux(window: impl Into<String>, host: Option<String>) -> Result<Self, LabError> {
         let window = validate_window(window.into())?;
         Ok(Self {
@@ -377,6 +407,69 @@ impl DriverAnalyzer {
             window,
             container: None,
         })
+    }
+
+    /// Collect from Linux kernel interfaces through the native C collector.
+    #[cfg(feature = "native")]
+    pub fn linux_native(window: impl Into<String>, host: Option<String>) -> Result<Self, LabError> {
+        Self::linux_native_with(window, host, None, None)
+    }
+
+    /// Native collection with optional event-dump output or replay input.
+    #[cfg(feature = "native")]
+    pub fn linux_native_with(
+        window: impl Into<String>,
+        host: Option<String>,
+        replay: Option<PathBuf>,
+        dump: Option<PathBuf>,
+    ) -> Result<Self, LabError> {
+        let window = validate_window(window.into())?;
+        Ok(Self {
+            source: Box::new(native::NativeLinuxSource::with_paths(
+                host.unwrap_or_else(|| "localhost".to_string()),
+                replay,
+                dump,
+            )),
+            platform: Platform::Linux,
+            window,
+            container: None,
+        })
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub fn linux_native(
+        window: impl Into<String>,
+        _host: Option<String>,
+    ) -> Result<Self, LabError> {
+        let _ = window;
+        Err(LabError::Config(
+            "built without the `native` collector feature".into(),
+        ))
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub fn linux_native_with(
+        window: impl Into<String>,
+        _host: Option<String>,
+        _replay: Option<PathBuf>,
+        _dump: Option<PathBuf>,
+    ) -> Result<Self, LabError> {
+        let _ = window;
+        Err(LabError::Config(
+            "built without the `native` collector feature".into(),
+        ))
+    }
+
+    pub fn linux_with_native(
+        window: impl Into<String>,
+        host: Option<String>,
+        native: bool,
+    ) -> Result<Self, LabError> {
+        if native {
+            Self::linux_native(window, host)
+        } else {
+            Self::linux(window, host)
+        }
     }
 
     pub fn container(name: impl Into<String>, window: impl Into<String>) -> Result<Self, LabError> {
@@ -393,12 +486,7 @@ impl DriverAnalyzer {
     }
 
     pub fn mock(host: impl Into<String>) -> Self {
-        Self {
-            source: Box::new(MockSource { host: host.into() }),
-            platform: Platform::MacOS,
-            window: "1h".to_string(),
-            container: None,
-        }
+        Self::mock_platform(host, Platform::Linux)
     }
 
     pub fn mock_platform(host: impl Into<String>, platform: Platform) -> Self {
@@ -406,7 +494,7 @@ impl DriverAnalyzer {
             source: Box::new(MockSource { host: host.into() }),
             platform,
             window: "1h".to_string(),
-            container: None,
+            container: (platform == Platform::Container).then(|| "mock-container".to_string()),
         }
     }
 
@@ -418,7 +506,7 @@ impl DriverAnalyzer {
             }),
             platform,
             window: "1h".to_string(),
-            container: None,
+            container: (platform == Platform::Container).then(|| "bundle".to_string()),
         }
     }
 
@@ -435,19 +523,8 @@ impl DriverAnalyzer {
     }
 
     pub fn sources(platform: Platform, container: Option<&str>) -> Vec<SourceStatus> {
-        let keys: &[SourceKey] = match platform {
-            Platform::MacOS => &[
-                SourceKey::Kexts,
-                SourceKey::IoRegistry,
-                SourceKey::UnifiedLog,
-            ],
-            Platform::Linux | Platform::Container => &[
-                SourceKey::Modules,
-                SourceKey::UsbDevices,
-                SourceKey::KernelLog,
-            ],
-        };
-        keys.iter()
+        source_keys(platform)
+            .iter()
             .map(|key| SourceStatus {
                 name: key.label().to_string(),
                 command: key.command("1h", platform, container),
@@ -459,52 +536,30 @@ impl DriverAnalyzer {
     }
 
     pub fn snapshot(&self) -> Result<DriverSnapshot, LabError> {
-        let keys: &[SourceKey] = match self.platform {
-            Platform::MacOS => &[
-                SourceKey::Kexts,
-                SourceKey::IoRegistry,
-                SourceKey::UnifiedLog,
-            ],
-            Platform::Linux | Platform::Container => &[
-                SourceKey::Modules,
-                SourceKey::UsbDevices,
-                SourceKey::KernelLog,
-            ],
-        };
-        let mut kexts = Vec::new();
         let mut modules = Vec::new();
         let mut bindings = Vec::new();
         let mut logs = Vec::new();
         let mut sources = Vec::new();
 
-        for &key in keys {
+        for &key in source_keys(self.platform) {
             let command = key.command(&self.window, self.platform, self.container.as_deref());
-            match self.source.run(key, &self.window) {
-                Ok(text) => {
-                    let records = match key {
-                        SourceKey::Kexts => {
-                            kexts = parse_kextstat(&text);
-                            kexts.len()
+            match self.source.collect(key) {
+                Ok(collected) => {
+                    let records = match collected {
+                        Collected::Modules(mut items) => {
+                            let count = items.len();
+                            modules.append(&mut items);
+                            count
                         }
-                        SourceKey::IoRegistry => {
-                            bindings = bindings_from_ioreg(&parse_ioreg(&text));
-                            bindings.len()
+                        Collected::Usb(mut items) | Collected::Pci(mut items) => {
+                            let count = items.len();
+                            bindings.append(&mut items);
+                            count
                         }
-                        SourceKey::UnifiedLog => {
-                            logs = parse_unified_log(&text);
-                            logs.len()
-                        }
-                        SourceKey::Modules => {
-                            modules = parse_modules(&text);
-                            modules.len()
-                        }
-                        SourceKey::UsbDevices => {
-                            bindings = bindings_from_lsusb(&text);
-                            bindings.len()
-                        }
-                        SourceKey::KernelLog => {
-                            logs = parse_dmesg(&text);
-                            logs.len()
+                        Collected::KernelLog(mut items) => {
+                            let count = items.len();
+                            logs.append(&mut items);
+                            count
                         }
                     };
                     sources.push(SourceStatus {
@@ -525,43 +580,9 @@ impl DriverAnalyzer {
             }
         }
 
-        let mut findings = Vec::new();
-        for source in sources.iter().filter(|s| !s.ok) {
-            findings.push(Finding {
-                severity: Severity::Warning,
-                code: "source_unavailable".to_string(),
-                target: source.name.clone(),
-                message: source
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "source failed".into()),
-            });
-        }
-        for record in &logs {
-            if is_error_message(&record.message) {
-                let target = if record.subsystem.is_empty() {
-                    record.process.clone()
-                } else {
-                    record.subsystem.clone()
-                };
-                findings.push(Finding {
-                    severity: Severity::Error,
-                    code: "driver_log_error".to_string(),
-                    target,
-                    message: record.message.clone(),
-                });
-            }
-        }
-        for binding in &bindings {
-            if binding.driver == "unknown" {
-                findings.push(Finding {
-                    severity: Severity::Warning,
-                    code: "driver_unbound".to_string(),
-                    target: binding.object.clone(),
-                    message: format!("no driver class reported for {}", binding.object),
-                });
-            }
-        }
+        let graph = build_graph(&modules, &bindings, &logs);
+        let mut findings = findings_from_records(&sources, &logs, &bindings);
+        findings.extend(graph_findings(&graph));
 
         Ok(DriverSnapshot {
             host: self.host().to_string(),
@@ -569,11 +590,11 @@ impl DriverAnalyzer {
             collected_at: now(),
             window: self.window.clone(),
             sources,
-            kexts,
             modules,
             bindings,
             logs,
             findings,
+            graph,
         })
     }
 }
@@ -604,101 +625,252 @@ fn is_error_message(message: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
-fn parse_kextstat(text: &str) -> Vec<KextInfo> {
-    text.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let t = line.split_whitespace().collect::<Vec<_>>();
-            if t.len() < 9 {
-                return None;
-            }
-            let linked_line = t[8..].join(" ");
-            let linked_against = linked_line
-                .split_once('<')
-                .and_then(|(_, tail)| tail.split_once('>'))
-                .map(|(body, _)| body.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default();
-            Some(KextInfo {
-                index: t[0].parse().ok()?,
-                refs: t[1].parse().ok()?,
-                name: t[5].to_string(),
-                version: t[6].trim_matches(|c| c == '(' || c == ')').to_string(),
-                linked_against,
-            })
-        })
-        .collect()
-}
-
-#[derive(Debug)]
-struct IoObject {
-    name: String,
-    class: String,
-    properties: BTreeMap<String, String>,
-}
-
-fn parse_ioreg(text: &str) -> Vec<IoObject> {
-    let mut objects = Vec::new();
-    let mut current: Option<IoObject> = None;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let candidate = trimmed.trim_start_matches('|').trim_start();
-        let header = candidate
-            .strip_prefix("+-o ")
-            .or_else(|| candidate.strip_prefix("|-o "));
-        if let Some(rest) = header {
-            if let Some(object) = current.take() {
-                objects.push(object);
-            }
-            let name = rest.split("  <").next().unwrap_or(rest).trim().to_string();
-            let class = rest
-                .split_once("class ")
-                .and_then(|(_, tail)| tail.split_once(','))
-                .map(|(class, _)| class.trim().to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
-            current = Some(IoObject {
-                name,
-                class,
-                properties: BTreeMap::new(),
+fn findings_from_records(
+    sources: &[SourceStatus],
+    logs: &[LogRecord],
+    bindings: &[DriverBinding],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for source in sources.iter().filter(|s| !s.ok) {
+        findings.push(Finding {
+            severity: Severity::Warning,
+            code: "source_unavailable".to_string(),
+            target: source.name.clone(),
+            message: source
+                .error
+                .clone()
+                .unwrap_or_else(|| "source failed".into()),
+        });
+    }
+    for record in logs {
+        if is_error_message(&record.message) {
+            let target = if record.subsystem.is_empty() {
+                record.process.clone()
+            } else {
+                record.subsystem.clone()
+            };
+            findings.push(Finding {
+                severity: Severity::Error,
+                code: "driver_log_error".to_string(),
+                target,
+                message: record.message.clone(),
             });
-            continue;
         }
-        if let Some(object) = current.as_mut() {
-            if let Some((key, value)) = parse_property(candidate) {
-                object.properties.insert(key, value);
+    }
+    for binding in bindings {
+        if binding.driver == "unknown" {
+            findings.push(Finding {
+                severity: Severity::Warning,
+                code: "driver_unbound".to_string(),
+                target: binding.object.clone(),
+                message: format!("no driver class reported for {}", binding.object),
+            });
+        }
+    }
+    findings
+}
+
+fn add_node(
+    nodes: &mut BTreeMap<String, GraphNode>,
+    id: &str,
+    kind: NodeKind,
+    label: &str,
+    attrs: BTreeMap<String, String>,
+) {
+    nodes.entry(id.to_string()).or_insert_with(|| GraphNode {
+        id: id.to_string(),
+        kind,
+        label: label.to_string(),
+        attrs,
+    });
+}
+
+fn push_edge(
+    edges: &mut Vec<GraphEdge>,
+    seen: &mut BTreeSet<(String, String, EdgeKind)>,
+    from: &str,
+    to: &str,
+    kind: EdgeKind,
+) {
+    let key = (from.to_string(), to.to_string(), kind);
+    if seen.insert(key) {
+        edges.push(GraphEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind,
+        });
+    }
+}
+
+fn build_graph(
+    modules: &[ModuleInfo],
+    bindings: &[DriverBinding],
+    logs: &[LogRecord],
+) -> DriverGraph {
+    let mut nodes: BTreeMap<String, GraphNode> = BTreeMap::new();
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut seen: BTreeSet<(String, String, EdgeKind)> = BTreeSet::new();
+
+    for module in modules {
+        let id = format!("module:{}", module.name);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("size".to_string(), module.size.to_string());
+        attrs.insert("refs".to_string(), module.refs.to_string());
+        add_node(&mut nodes, &id, NodeKind::Module, &module.name, attrs);
+        for user in &module.used_by {
+            let user_id = format!("module:{user}");
+            add_node(
+                &mut nodes,
+                &user_id,
+                NodeKind::Module,
+                user,
+                BTreeMap::new(),
+            );
+            // `used_by` on module M lists modules that depend on M.
+            push_edge(&mut edges, &mut seen, &user_id, &id, EdgeKind::DependsOn);
+        }
+    }
+
+    for binding in bindings {
+        let (kind, prefix) = if binding.bus == "pci" {
+            (NodeKind::PciDevice, "pci")
+        } else {
+            (NodeKind::UsbDevice, "usb")
+        };
+        let id = format!("{prefix}:{}", binding.object);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("class".to_string(), binding.class.clone());
+        if let Some(v) = &binding.vendor_id {
+            attrs.insert("vendor_id".to_string(), v.clone());
+        }
+        if let Some(v) = &binding.product_id {
+            attrs.insert("product_id".to_string(), v.clone());
+        }
+        if let Some(v) = &binding.product_name {
+            attrs.insert("product_name".to_string(), v.clone());
+        }
+        add_node(&mut nodes, &id, kind, &binding.object, attrs);
+
+        if !matches!(binding.driver.as_str(), "unknown" | "not reported" | "") {
+            let driver_id = format!("driver:{}", binding.driver);
+            add_node(
+                &mut nodes,
+                &driver_id,
+                NodeKind::Driver,
+                &binding.driver,
+                BTreeMap::new(),
+            );
+            push_edge(&mut edges, &mut seen, &id, &driver_id, EdgeKind::Binds);
+        }
+    }
+
+    let mut kernel_added = false;
+    for record in logs.iter().filter(|r| is_error_message(&r.message)) {
+        let target = if record.subsystem.is_empty() {
+            record.process.clone()
+        } else {
+            record.subsystem.clone()
+        };
+        let kernel_id = "kernel";
+        if !kernel_added {
+            add_node(
+                &mut nodes,
+                kernel_id,
+                NodeKind::Kernel,
+                "kernel",
+                BTreeMap::new(),
+            );
+            kernel_added = true;
+        }
+        let target_id = format!("subsystem:{target}");
+        add_node(
+            &mut nodes,
+            &target_id,
+            NodeKind::Subsystem,
+            &target,
+            BTreeMap::new(),
+        );
+        push_edge(
+            &mut edges,
+            &mut seen,
+            kernel_id,
+            &target_id,
+            EdgeKind::Mentions,
+        );
+    }
+
+    DriverGraph {
+        nodes: nodes.into_values().collect(),
+        edges,
+    }
+}
+
+fn collect_cycles<'a>(
+    node: &'a str,
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    state: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    cycles: &mut BTreeSet<Vec<String>>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+    if let Some(nexts) = adj.get(node) {
+        for &next in nexts {
+            match state.get(next).copied().unwrap_or(0) {
+                0 => collect_cycles(next, adj, state, stack, cycles),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|&n| n == next) {
+                        let mut cycle: Vec<String> =
+                            stack[pos..].iter().map(|s| s.to_string()).collect();
+                        cycle.sort();
+                        cycles.insert(cycle);
+                    }
+                }
+                _ => {}
             }
         }
     }
-    if let Some(object) = current {
-        objects.push(object);
-    }
-    objects
+    stack.pop();
+    state.insert(node, 2);
 }
 
-fn parse_property(line: &str) -> Option<(String, String)> {
-    let (key, value) = line.split_once(" = ")?;
-    let key = key.trim().trim_matches('"');
-    if key.is_empty() {
-        return None;
+fn graph_findings(graph: &DriverGraph) -> Vec<Finding> {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.kind == EdgeKind::DependsOn {
+            adj.entry(edge.from.as_str())
+                .or_default()
+                .push(edge.to.as_str());
+        }
     }
-    let value = value.trim().trim_matches('"');
-    Some((key.to_string(), value.to_string()))
-}
-
-fn bindings_from_ioreg(objects: &[IoObject]) -> Vec<DriverBinding> {
-    objects
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+    for &start in adj.keys() {
+        if state.get(start).copied().unwrap_or(0) == 0 {
+            collect_cycles(start, &adj, &mut state, &mut stack, &mut cycles);
+        }
+    }
+    let labels: BTreeMap<&str, &str> = graph
+        .nodes
         .iter()
-        .filter(|object| object.class != "IORegistryEntry")
-        .map(|object| DriverBinding {
-            object: object.name.clone(),
-            class: object.class.clone(),
-            driver: object
-                .properties
-                .get("IOClass")
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string()),
-            vendor_id: object.properties.get("idVendor").cloned(),
-            product_id: object.properties.get("idProduct").cloned(),
-            product_name: object.properties.get("USB Product Name").cloned(),
+        .map(|node| (node.id.as_str(), node.label.as_str()))
+        .collect();
+    cycles
+        .into_iter()
+        .map(|cycle| {
+            let mut names: Vec<&str> = cycle
+                .iter()
+                .map(|id| labels.get(id.as_str()).copied().unwrap_or(id.as_str()))
+                .collect();
+            names.sort_unstable();
+            let target = names.join(",");
+            Finding {
+                severity: Severity::Error,
+                code: "module_cycle".to_string(),
+                target,
+                message: format!("kernel module dependency cycle: {}", names.join(" -> ")),
+            }
         })
         .collect()
 }
@@ -736,6 +908,7 @@ fn bindings_from_lsusb(text: &str) -> Vec<DriverBinding> {
                 .map(|(_, tail)| tail);
             Some(DriverBinding {
                 object: line.trim().to_string(),
+                bus: "usb".to_string(),
                 class: "usb".to_string(),
                 driver: "not reported".to_string(),
                 vendor_id: Some(vendor_id.to_string()),
@@ -746,35 +919,138 @@ fn bindings_from_lsusb(text: &str) -> Vec<DriverBinding> {
         .collect()
 }
 
-fn parse_unified_log(text: &str) -> Vec<LogRecord> {
-    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) {
-        return items.iter().filter_map(record_from_value).collect();
+fn parse_usb_devices_proc(text: &str) -> Vec<DriverBinding> {
+    fn kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        let idx = line.find(key)?;
+        let rest = line[idx + key.len()..].trim_start();
+        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        let value = rest[..end].trim();
+        (!value.is_empty()).then_some(value)
     }
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|value| record_from_value(&value))
-        .collect()
+
+    let mut out = Vec::new();
+    let mut current: Option<DriverBinding> = None;
+    for line in text.lines() {
+        if line.starts_with("T:") {
+            if let Some(previous) = current.take() {
+                out.push(previous);
+            }
+            let bus = kv(line, "Bus=").unwrap_or("?");
+            let dev = kv(line, "Dev#=").unwrap_or("?");
+            current = Some(DriverBinding {
+                object: format!("Bus {bus} Device {dev}"),
+                bus: "usb".to_string(),
+                class: "usb".to_string(),
+                driver: "not reported".to_string(),
+                vendor_id: None,
+                product_id: None,
+                product_name: None,
+            });
+        } else if let Some(binding) = current.as_mut() {
+            if line.starts_with("P:") {
+                if let Some(v) = kv(line, "Vendor=") {
+                    binding.vendor_id = Some(v.to_string());
+                }
+                if let Some(v) = kv(line, "ProdID=") {
+                    binding.product_id = Some(v.to_string());
+                }
+            } else if line.starts_with("S:") {
+                if let Some(name) = line
+                    .trim()
+                    .strip_prefix("S:")
+                    .map(str::trim)
+                    .and_then(|rest| rest.strip_prefix("Product="))
+                {
+                    binding.product_name = Some(name.trim().to_string());
+                }
+            }
+        }
+    }
+    if let Some(last) = current {
+        out.push(last);
+    }
+    out
 }
 
-fn record_from_value(value: &Value) -> Option<LogRecord> {
-    let str_field = |key: &str| -> String {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let message = str_field("eventMessage");
-    if message.is_empty() {
-        return None;
+fn parse_lspci_ids(text: &str) -> (Option<String>, Option<String>) {
+    let mut result = (None, None);
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        let inside = &after[..end];
+        if let Some((vendor, product)) = inside.split_once(':') {
+            let vendor = vendor.trim();
+            let product = product.trim();
+            if !vendor.is_empty()
+                && !product.is_empty()
+                && vendor.chars().all(|c| c.is_ascii_hexdigit())
+                && product.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                result = (Some(vendor.to_string()), Some(product.to_string()));
+            }
+        }
+        rest = &after[end + 1..];
     }
-    Some(LogRecord {
-        timestamp: str_field("timestamp"),
-        process: str_field("process"),
-        subsystem: str_field("subsystem"),
-        category: str_field("category"),
-        message,
-    })
+    result
+}
+
+fn bindings_from_lspci(text: &str) -> Vec<DriverBinding> {
+    let mut out = Vec::new();
+    let mut current: Option<DriverBinding> = None;
+    for line in text.lines() {
+        let indented = line.chars().next().is_some_and(|c| c.is_whitespace());
+        if indented {
+            if let Some(binding) = current.as_mut() {
+                if let Some(driver) = line.trim().strip_prefix("Kernel driver in use:") {
+                    let driver = driver.trim();
+                    if !driver.is_empty() {
+                        binding.driver = driver.to_string();
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(previous) = current.take() {
+            out.push(previous);
+        }
+        let Some((bdf, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let class = rest
+            .split(" [")
+            .next()
+            .unwrap_or(rest)
+            .split(':')
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+        let description = rest
+            .split_once("]: ")
+            .map(|(_, tail)| tail.trim())
+            .unwrap_or(rest.trim());
+        let description = description
+            .rfind(" [")
+            .map(|idx| description[..idx].trim())
+            .unwrap_or(description);
+        let (vendor_id, product_id) = parse_lspci_ids(rest);
+        current = Some(DriverBinding {
+            object: bdf.to_string(),
+            bus: "pci".to_string(),
+            class,
+            driver: "unknown".to_string(),
+            vendor_id,
+            product_id,
+            product_name: (!description.is_empty()).then(|| description.to_string()),
+        });
+    }
+    if let Some(last) = current {
+        out.push(last);
+    }
+    out
 }
 
 fn parse_dmesg(text: &str) -> Vec<LogRecord> {
@@ -805,44 +1081,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_mock_kextstat() {
-        let kexts = parse_kextstat(KEXTSTAT_MOCK);
-        assert_eq!(kexts.len(), 3);
-        assert_eq!(kexts[1].name, "com.example.driver.ScopeBridge");
-        assert_eq!(kexts[1].version, "2.3.1");
-        assert_eq!(kexts[1].refs, 0);
-        assert_eq!(kexts[1].linked_against.len(), 1);
-    }
-
-    #[test]
-    fn parse_kextstat_ignores_short_rows() {
-        let text =
-            "Index Refs Address Size Wired Name (Version) <Linked Against>\n1 0 0xff 1 2 short";
-        assert!(parse_kextstat(text).is_empty());
-    }
-
-    #[test]
-    fn parses_mock_ioreg_bindings() {
-        let objects = parse_ioreg(IOREG_MOCK);
-        assert_eq!(objects.len(), 3);
-        let bindings = bindings_from_ioreg(&objects);
-        assert_eq!(bindings[0].class, "AppleUSBXHCI");
-        assert_eq!(bindings[2].vendor_id.as_deref(), Some("0x1234 (4660)"));
-        assert_eq!(bindings[2].product_name.as_deref(), Some("ScopeBridge"));
-        assert_eq!(bindings[2].driver, "com.example.driver.ScopeBridge");
-    }
-
-    #[test]
-    fn parses_mock_unified_log() {
-        let records = parse_unified_log(LOG_MOCK);
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].subsystem, "com.apple.driver.usb");
-        assert!(is_error_message(&records[0].message));
-        assert!(!is_error_message(&records[2].message));
-    }
-
-    #[test]
-    fn parses_linux_module_and_usb_inventory() {
+    fn parses_mock_linux_module_and_usb_inventory() {
         let modules = parse_modules(LSMOD_MOCK);
         assert_eq!(modules.len(), 3);
         assert_eq!(modules[0].name, "usbcore");
@@ -857,6 +1096,34 @@ mod tests {
             bindings[1].product_name.as_deref(),
             Some("ScopeBridge Lab Interface")
         );
+        assert_eq!(bindings[1].bus, "usb");
+    }
+
+    #[test]
+    fn parses_proc_usb_devices_for_containers() {
+        let bindings = parse_usb_devices_proc(USB_DEVICES_PROC_MOCK);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].object, "Bus 01 Device 3");
+        assert_eq!(bindings[0].vendor_id.as_deref(), Some("1234"));
+        assert_eq!(bindings[0].product_id.as_deref(), Some("5678"));
+        assert_eq!(
+            bindings[0].product_name.as_deref(),
+            Some("ScopeBridge Lab Interface")
+        );
+    }
+
+    #[test]
+    fn parses_lspci_and_flags_unbound_devices() {
+        let bindings = bindings_from_lspci(LSPCI_MOCK);
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].object, "0000:00:14.0");
+        assert_eq!(bindings[0].class, "USB controller");
+        assert_eq!(bindings[0].driver, "xhci_hcd");
+        assert_eq!(bindings[0].vendor_id.as_deref(), Some("8086"));
+        assert_eq!(bindings[0].product_id.as_deref(), Some("9ded"));
+        assert_eq!(bindings[1].driver, "e1000e");
+        assert_eq!(bindings[2].driver, "unknown");
+        assert_eq!(bindings[2].vendor_id.as_deref(), Some("10de"));
     }
 
     #[test]
@@ -869,73 +1136,123 @@ mod tests {
     }
 
     #[test]
-    fn mock_snapshot_collects_all_sources() {
-        let snapshot = DriverAnalyzer::mock("macbook-mock").snapshot().unwrap();
-        assert_eq!(snapshot.host, "macbook-mock");
-        assert_eq!(snapshot.platform, Platform::MacOS);
-        assert!(snapshot.sources.iter().all(|s| s.ok));
-        assert_eq!(snapshot.kexts.len(), 3);
-        assert_eq!(snapshot.bindings.len(), 3);
-        assert_eq!(snapshot.logs.len(), 3);
-        assert!(snapshot
-            .findings
-            .iter()
-            .any(|f| f.code == "driver_log_error"));
-    }
-
-    #[test]
-    fn mock_linux_snapshot_uses_linux_sources() {
-        let analyzer = DriverAnalyzer::mock_platform("lab-host", Platform::Linux);
-        let snapshot = analyzer.snapshot().unwrap();
+    fn mock_snapshot_collects_all_sources_and_builds_graph() {
+        let snapshot = DriverAnalyzer::mock("lab-host").snapshot().unwrap();
+        assert_eq!(snapshot.host, "lab-host");
         assert_eq!(snapshot.platform, Platform::Linux);
-        assert!(snapshot.kexts.is_empty());
+        assert_eq!(snapshot.sources.len(), 4);
+        assert!(snapshot.sources.iter().all(|s| s.ok));
         assert_eq!(snapshot.modules.len(), 3);
-        assert_eq!(snapshot.bindings.len(), 2);
+        assert_eq!(snapshot.bindings.len(), 5); // 2 usb + 3 pci
         assert_eq!(snapshot.logs.len(), 2);
         assert!(snapshot
             .findings
             .iter()
             .any(|f| f.code == "driver_log_error"));
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.code == "driver_unbound" && f.target == "0000:01:00.0"));
+
+        // Graph: bound devices point at driver nodes.
+        assert!(snapshot
+            .graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Binds && e.to == "driver:xhci_hcd"));
+        assert!(snapshot.graph.nodes.iter().any(|n| n.id == "kernel"));
+        assert!(snapshot
+            .graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Mentions));
+    }
+
+    #[test]
+    fn mock_container_snapshot_uses_container_sources() {
+        let analyzer = DriverAnalyzer::mock_platform("lab-container", Platform::Container);
+        let snapshot = analyzer.snapshot().unwrap();
+        assert_eq!(snapshot.platform, Platform::Container);
+        assert_eq!(snapshot.sources.len(), 3);
+        assert_eq!(snapshot.modules.len(), 3);
+        assert_eq!(snapshot.bindings.len(), 2);
+        assert_eq!(snapshot.logs.len(), 2);
+    }
+
+    #[test]
+    fn detects_module_dependency_cycles() {
+        let modules = vec![
+            ModuleInfo {
+                name: "alpha".into(),
+                size: 1,
+                refs: 0,
+                used_by: vec!["beta".into()],
+            },
+            ModuleInfo {
+                name: "beta".into(),
+                size: 1,
+                refs: 0,
+                used_by: vec!["alpha".into()],
+            },
+        ];
+        let graph = build_graph(&modules, &[], &[]);
+        let findings = graph_findings(&graph);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "module_cycle");
+        assert_eq!(findings[0].target, "alpha,beta");
     }
 
     #[test]
     fn container_commands_use_docker_exec() {
         let command = SourceKey::Modules.command("1h", Platform::Container, Some("lab-runner"));
         assert_eq!(command, "docker exec lab-runner cat /proc/modules");
+        let pci = SourceKey::PciDevices.command("1h", Platform::Linux, None);
+        assert_eq!(pci, "lspci -Dnnk");
     }
 
     #[test]
     fn reads_evidence_bundle() {
-        let dir = std::env::temp_dir().join("driveranalyzer-evidence-test");
+        let dir = std::env::temp_dir().join("driveranalyzer-evidence-test-v2");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("kextstat.txt"), KEXTSTAT_MOCK).unwrap();
-        fs::write(dir.join("ioreg.txt"), IOREG_MOCK).unwrap();
-        fs::write(dir.join("unified_log.json"), LOG_MOCK).unwrap();
         fs::write(dir.join("modules.txt"), LSMOD_MOCK).unwrap();
         fs::write(dir.join("lsusb.txt"), LSUSB_MOCK).unwrap();
+        fs::write(dir.join("lspci.txt"), LSPCI_MOCK).unwrap();
         fs::write(dir.join("dmesg.txt"), DMESG_MOCK).unwrap();
-
-        let mac = DriverAnalyzer::files(&dir, "bundle", Platform::MacOS)
-            .snapshot()
-            .unwrap();
-        assert_eq!(mac.kexts.len(), 3);
-        assert_eq!(mac.bindings.len(), 3);
 
         let linux = DriverAnalyzer::files(&dir, "bundle", Platform::Linux)
             .snapshot()
             .unwrap();
         assert_eq!(linux.modules.len(), 3);
-        assert_eq!(linux.bindings.len(), 2);
+        assert_eq!(linux.bindings.len(), 5);
+        assert_eq!(linux.logs.len(), 2);
+
+        // A proc-style USB dump replays through the container parser.
+        fs::write(dir.join("lsusb.txt"), USB_DEVICES_PROC_MOCK).unwrap();
+        let container = DriverAnalyzer::files(&dir, "bundle", Platform::Container)
+            .snapshot()
+            .unwrap();
+        assert_eq!(container.bindings.len(), 1);
+        assert_eq!(container.bindings[0].object, "Bus 01 Device 3");
 
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn rejects_invalid_window() {
-        assert!(DriverAnalyzer::local("1h", None).is_ok());
+        assert!(DriverAnalyzer::linux("1h", None).is_ok());
         assert!(DriverAnalyzer::linux("24h", None).is_ok());
-        assert!(DriverAnalyzer::local("--last;rm", None).is_err());
+        assert!(DriverAnalyzer::linux("--last;rm", None).is_err());
         assert!(DriverAnalyzer::linux("abc", None).is_err());
         assert!(DriverAnalyzer::container("", "1h").is_err());
+    }
+
+    #[test]
+    fn native_backend_is_feature_gated() {
+        let result = DriverAnalyzer::linux_native("1h", None);
+        if cfg!(feature = "native") {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
