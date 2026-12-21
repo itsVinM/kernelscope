@@ -30,8 +30,8 @@ impl Scenario {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Step {
     AnalyzeSummary { instrument: String },
-    AnalyzeKexts { instrument: String },
     AnalyzeModules { instrument: String },
+    AnalyzePci { instrument: String },
     AnalyzeBindings { instrument: String },
     AnalyzeLogs { instrument: String },
 }
@@ -71,9 +71,11 @@ impl LabRunner {
                 window,
                 host,
                 container,
+                native,
             }) => match platform {
-                Platform::MacOS => DriverAnalyzer::local(window.clone(), host.clone()),
-                Platform::Linux => DriverAnalyzer::linux(window.clone(), host.clone()),
+                Platform::Linux => {
+                    DriverAnalyzer::linux_with_native(window.clone(), host.clone(), *native)
+                }
                 Platform::Container => {
                     let name = container.clone().ok_or_else(|| {
                         LabError::Config("container name is required for platform container".into())
@@ -135,8 +137,8 @@ impl LabRunner {
     fn execute(&self, step: &Step) -> Result<(Value, Vec<LogEvent>), LabError> {
         let instrument = match step {
             Step::AnalyzeSummary { instrument }
-            | Step::AnalyzeKexts { instrument }
             | Step::AnalyzeModules { instrument }
+            | Step::AnalyzePci { instrument }
             | Step::AnalyzeBindings { instrument }
             | Step::AnalyzeLogs { instrument } => instrument,
         };
@@ -147,16 +149,23 @@ impl LabRunner {
             Step::AnalyzeSummary { .. } => {
                 serde_json::to_value(snapshot).map_err(LabError::Json)?
             }
-            Step::AnalyzeKexts { .. } => json!({
-                "host": snapshot.host,
-                "count": snapshot.kexts.len(),
-                "kexts": snapshot.kexts,
-            }),
             Step::AnalyzeModules { .. } => json!({
                 "host": snapshot.host,
                 "count": snapshot.modules.len(),
                 "modules": snapshot.modules,
             }),
+            Step::AnalyzePci { .. } => {
+                let pci = snapshot
+                    .bindings
+                    .into_iter()
+                    .filter(|binding| binding.bus == "pci")
+                    .collect::<Vec<_>>();
+                json!({
+                    "host": snapshot.host,
+                    "count": pci.len(),
+                    "bindings": pci,
+                })
+            }
             Step::AnalyzeBindings { .. } => json!({
                 "host": snapshot.host,
                 "count": snapshot.bindings.len(),
@@ -191,8 +200,8 @@ fn finding_logs(target: &str, op: &str, findings: &[Finding]) -> Vec<LogEvent> {
 fn step_kind(step: &Step) -> &'static str {
     match step {
         Step::AnalyzeSummary { .. } => "analyze_summary",
-        Step::AnalyzeKexts { .. } => "analyze_kexts",
         Step::AnalyzeModules { .. } => "analyze_modules",
+        Step::AnalyzePci { .. } => "analyze_pci",
         Step::AnalyzeBindings { .. } => "analyze_bindings",
         Step::AnalyzeLogs { .. } => "analyze_logs",
     }
@@ -225,9 +234,9 @@ name: mock
 steps:
   - kind: analyze_summary
     instrument: mockanalyze
-  - kind: analyze_kexts
-    instrument: mockanalyze
   - kind: analyze_modules
+    instrument: mockanalyze
+  - kind: analyze_pci
     instrument: mockanalyze
   - kind: analyze_logs
     instrument: mockanalyze
@@ -238,5 +247,7 @@ steps:
         let result = runner.run(&scenario).unwrap();
         assert!(result.steps.iter().all(|s| s.ok));
         assert!(!result.logs.is_empty());
+        let pci = result.steps[2].data.as_ref().unwrap();
+        assert_eq!(pci["count"], 3);
     }
 }

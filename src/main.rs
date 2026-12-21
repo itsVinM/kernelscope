@@ -27,7 +27,6 @@ enum ReportFormat {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum PlatformArg {
-    Macos,
     Linux,
     Container,
 }
@@ -35,7 +34,6 @@ enum PlatformArg {
 impl From<PlatformArg> for Platform {
     fn from(value: PlatformArg) -> Self {
         match value {
-            PlatformArg::Macos => Self::MacOS,
             PlatformArg::Linux => Self::Linux,
             PlatformArg::Container => Self::Container,
         }
@@ -45,7 +43,7 @@ impl From<PlatformArg> for Platform {
 #[derive(Parser)]
 #[command(
     name = "driveranalyzer",
-    about = "Driver-stack analyzer for macOS, Linux, and containers"
+    about = "Driver-stack analyzer for Linux and containers with a native C collector"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -103,21 +101,10 @@ struct CollectArgs {
 enum AnalyzeCommand {
     /// Show collector commands for a platform
     Sources {
-        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        #[arg(long, value_enum, default_value_t = PlatformArg::Linux)]
         platform: PlatformArg,
         #[arg(long)]
         container: Option<String>,
-    },
-    /// Collect from the local macOS driver stack
-    Macos {
-        #[arg(long, default_value = "1h")]
-        window: String,
-        #[arg(long, default_value = "localhost")]
-        host: String,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
-        format: OutputFormat,
-        #[arg(long)]
-        out: Option<PathBuf>,
     },
     /// Collect from the local Linux driver stack
     Linux {
@@ -125,6 +112,15 @@ enum AnalyzeCommand {
         window: String,
         #[arg(long, default_value = "localhost")]
         host: String,
+        /// Use the native C collector (requires the `native` Cargo feature)
+        #[arg(long)]
+        native: bool,
+        /// Write collected native events to a replayable dump
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// Replay a native event dump instead of collecting live
+        #[arg(long)]
+        replay: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
         #[arg(long)]
@@ -143,7 +139,7 @@ enum AnalyzeCommand {
     /// Replay a saved evidence bundle
     Files {
         dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        #[arg(long, value_enum, default_value_t = PlatformArg::Linux)]
         platform: PlatformArg,
         #[arg(long, default_value = "bundle")]
         host: String,
@@ -154,7 +150,7 @@ enum AnalyzeCommand {
     },
     /// Collect from the bundled fixture (no host required)
     Demo {
-        #[arg(long, value_enum, default_value_t = PlatformArg::Macos)]
+        #[arg(long, value_enum, default_value_t = PlatformArg::Linux)]
         platform: PlatformArg,
         #[arg(long, default_value = "mock-host")]
         host: String,
@@ -168,17 +164,17 @@ enum AnalyzeCommand {
         #[command(flatten)]
         opts: CollectArgs,
     },
-    /// Loaded kernel extensions (macOS)
-    Kexts {
-        #[command(flatten)]
-        opts: CollectArgs,
-    },
     /// Loaded kernel modules (Linux/container)
     Modules {
         #[command(flatten)]
         opts: CollectArgs,
     },
-    /// Driver bindings from the device tree
+    /// PCI devices and their bound drivers (Linux)
+    Pci {
+        #[command(flatten)]
+        opts: CollectArgs,
+    },
+    /// Driver bindings from USB and PCI inventories
     Bindings {
         #[command(flatten)]
         opts: CollectArgs,
@@ -193,8 +189,8 @@ enum AnalyzeCommand {
 #[derive(Clone, Copy, Debug)]
 enum AnalyzeView {
     Summary,
-    Kexts,
     Modules,
+    Pci,
     Bindings,
     Logs,
 }
@@ -213,9 +209,11 @@ fn analyzer_handle(config: &LabConfig, name: &str) -> Result<DriverAnalyzer, Lab
             window,
             host,
             container,
+            native,
         }) => match platform {
-            Platform::MacOS => DriverAnalyzer::local(window.clone(), host.clone()),
-            Platform::Linux => DriverAnalyzer::linux(window.clone(), host.clone()),
+            Platform::Linux => {
+                DriverAnalyzer::linux_with_native(window.clone(), host.clone(), *native)
+            }
             Platform::Container => {
                 let name = container.clone().ok_or_else(|| {
                     LabError::Config("container name is required for platform container".into())
@@ -290,41 +288,38 @@ fn analyze_command(
                     "sources": DriverAnalyzer::sources(platform, container.as_deref()),
                     "snapshot_fields": [
                         "host", "platform", "collected_at", "window", "sources",
-                        "kexts", "modules", "bindings", "logs", "findings"
+                        "modules", "bindings", "logs", "findings", "graph"
                     ],
-                    "finding_codes": ["source_unavailable", "driver_log_error", "driver_unbound"],
+                    "finding_codes": [
+                        "source_unavailable", "driver_log_error", "driver_unbound",
+                        "module_cycle"
+                    ],
                     "evidence_files": [
-                        "kextstat.txt", "ioreg.txt", "unified_log.json",
-                        "modules.txt", "lsusb.txt", "dmesg.txt"
+                        "modules.txt", "lsusb.txt", "lspci.txt", "dmesg.txt"
                     ],
                 }),
             );
             Ok((envelope, OutputFormat::Json, None))
         }
-        AnalyzeCommand::Macos {
-            window,
-            host,
-            format,
-            out,
-        } => snapshot_envelope(
-            &DriverAnalyzer::local(window, Some(host))?,
-            "analyze macos",
-            "analyze_macos",
-            format,
-            out,
-        ),
         AnalyzeCommand::Linux {
             window,
             host,
+            native,
+            dump,
+            replay,
             format,
             out,
-        } => snapshot_envelope(
-            &DriverAnalyzer::linux(window, Some(host))?,
-            "analyze linux",
-            "analyze_linux",
-            format,
-            out,
-        ),
+        } => {
+            if dump.is_some() && !native && replay.is_none() {
+                return Err(LabError::Config("--dump requires --native".into()));
+            }
+            let analyzer = if native || replay.is_some() {
+                DriverAnalyzer::linux_native_with(window, Some(host), replay, dump)?
+            } else {
+                DriverAnalyzer::linux(window, Some(host))?
+            };
+            snapshot_envelope(&analyzer, "analyze linux", "analyze_linux", format, out)
+        }
         AnalyzeCommand::Container {
             name,
             window,
@@ -363,8 +358,8 @@ fn analyze_command(
             out,
         ),
         AnalyzeCommand::Summary { opts } => collect(opts, AnalyzeView::Summary),
-        AnalyzeCommand::Kexts { opts } => collect(opts, AnalyzeView::Kexts),
         AnalyzeCommand::Modules { opts } => collect(opts, AnalyzeView::Modules),
+        AnalyzeCommand::Pci { opts } => collect(opts, AnalyzeView::Pci),
         AnalyzeCommand::Bindings { opts } => collect(opts, AnalyzeView::Bindings),
         AnalyzeCommand::Logs { opts } => collect(opts, AnalyzeView::Logs),
     }
@@ -376,8 +371,8 @@ fn collect(
 ) -> Result<(Envelope<Value>, OutputFormat, Option<PathBuf>), LabError> {
     let (command, op) = match view {
         AnalyzeView::Summary => ("analyze summary", "analyze_summary"),
-        AnalyzeView::Kexts => ("analyze kexts", "analyze_kexts"),
         AnalyzeView::Modules => ("analyze modules", "analyze_modules"),
+        AnalyzeView::Pci => ("analyze pci", "analyze_pci"),
         AnalyzeView::Bindings => ("analyze bindings", "analyze_bindings"),
         AnalyzeView::Logs => ("analyze logs", "analyze_logs"),
     };
@@ -387,16 +382,23 @@ fn collect(
     let logs = finding_logs(&host, op, &snapshot.findings);
     let data = match view {
         AnalyzeView::Summary => serde_json::to_value(snapshot).map_err(LabError::Json)?,
-        AnalyzeView::Kexts => json!({
-            "host": snapshot.host,
-            "count": snapshot.kexts.len(),
-            "kexts": snapshot.kexts,
-        }),
         AnalyzeView::Modules => json!({
             "host": snapshot.host,
             "count": snapshot.modules.len(),
             "modules": snapshot.modules,
         }),
+        AnalyzeView::Pci => {
+            let pci = snapshot
+                .bindings
+                .into_iter()
+                .filter(|binding| binding.bus == "pci")
+                .collect::<Vec<_>>();
+            json!({
+                "host": snapshot.host,
+                "count": pci.len(),
+                "bindings": pci,
+            })
+        }
         AnalyzeView::Bindings => json!({
             "host": snapshot.host,
             "count": snapshot.bindings.len(),
@@ -501,7 +503,7 @@ fn envelope_csv(value: &Value) -> Result<String, LabError> {
         return findings_csv(&findings);
     }
     let data = value.get("data").unwrap_or(value);
-    for key in ["kexts", "modules", "bindings", "logs", "sources", "steps"] {
+    for key in ["modules", "bindings", "logs", "sources", "steps"] {
         if let Some(rows) = data.get(key).and_then(Value::as_array) {
             if !rows.is_empty() {
                 return records_csv(rows);
@@ -643,6 +645,29 @@ mod tests {
             Command::Analyze(args) => match args.command {
                 AnalyzeCommand::Container { name, window, .. } => {
                     assert_eq!(name, "lab-runner");
+                    assert_eq!(window, "24h");
+                }
+                other => panic!("unexpected analyze command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_linux_native_flag() {
+        let cli = Cli::try_parse_from([
+            "driveranalyzer",
+            "analyze",
+            "linux",
+            "--native",
+            "--window",
+            "24h",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Analyze(args) => match args.command {
+                AnalyzeCommand::Linux { native, window, .. } => {
+                    assert!(native);
                     assert_eq!(window, "24h");
                 }
                 other => panic!("unexpected analyze command: {other:?}"),

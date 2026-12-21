@@ -9,6 +9,10 @@ use crate::engine::analyze::Finding;
 use crate::engine::error::LabError;
 use crate::engine::log::LogEvent;
 
+/// Envelope contract version. Bumped in v2 when the macOS-only kext sources
+/// were removed, PCI bindings were added, and the typed graph landed.
+pub const SCHEMA_VERSION: &str = "driveranalyzer/2";
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -30,7 +34,7 @@ pub struct Envelope<T> {
 impl<T: Serialize> Envelope<T> {
     pub fn ok(command: impl Into<String>, target: impl Into<String>, data: T) -> Self {
         Self {
-            schema_version: "driveranalyzer/1",
+            schema_version: SCHEMA_VERSION,
             command: command.into(),
             target: target.into(),
             status: "ok".into(),
@@ -56,7 +60,7 @@ impl<T: Serialize> Envelope<T> {
 
 pub fn error_envelope(command: &str, error: &str) -> Value {
     json!({
-        "schema_version": "driveranalyzer/1",
+        "schema_version": SCHEMA_VERSION,
         "command": command,
         "target": "",
         "status": "error",
@@ -120,7 +124,7 @@ mod tests {
     fn envelope_json_has_schema() {
         let v = Envelope::ok("ping", "mock", json!({ "pong": true }));
         let text = v.to_json().unwrap();
-        assert!(text.contains("driveranalyzer/1"));
+        assert!(text.contains(SCHEMA_VERSION));
         assert!(text.contains("\"status\": \"ok\""));
     }
 
