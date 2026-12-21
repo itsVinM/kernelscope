@@ -1,57 +1,35 @@
 # driveranalyzer
 
-A Linux driver-stack analyzer split into two layers:
+A Linux driver-stack analyzer implemented in C:
 
-- **C collector** (`c/`): the kernel boundary — procfs, sysfs, `/dev/kmsg`, netlink uevents, optional libudev and eBPF. It exposes a small, versioned C ABI (`c/include/da_collector.h`) returning flat POD events.
-- **Rust engine** (`src/`, `crates/`): safe FFI wrappers, typed records, correlation into a `DriverGraph`, findings, and the CLI/JSON/YAML/CSV/Markdown reporting.
+- **C collector** (`c/`): procfs, sysfs, `/dev/kmsg`, netlink uevents, optional libudev and eBPF. It exposes a small, versioned C ABI (`c/include/da_collector.h`) returning flat POD events.
+- **C engine**: typed records, correlation into a `DriverGraph`, findings, and the CLI/JSON/YAML/CSV/Markdown reporting.
 
-The shell-out Linux collector (`lsmod`, `lsusb`, `lspci`, `dmesg`) and the container `docker exec` path remain available. macOS support was removed in schema v2.
+The shell-out Linux collector (`lsmod`, `lsusb`, `lspci`, `dmesg`) and the container `docker exec` path remain available.
 
 ## Architecture
 
 ```
 c/include/da_collector.h        stable C ABI (POD da_event, da_next)
-c/src/                          proc_modules, sysfs (USB/PCI), kmsg, uevent, udev, bpf
-        │
-crates/da-collector-sys         cc + bindgen build, generated bindings, layout tests
-crates/da-collector             safe wrapper: Collector -> Iterator<Result<Event, Error>>
-        │
-src/engine/native.rs            Event -> ModuleInfo / DriverBinding / LogRecord
-src/engine/analyze.rs           DriverSource seam, parsers, DriverGraph, findings
-src/engine/{config,report,scenario}.rs
-src/main.rs                     clap CLI
+c/include/da_engine.h           C engine API
+c/src/                          collector, engine, parsers, CLI, and reporting
 ```
-
-`DriverSource::collect` returns typed `Collected` records, so the engine does not care whether a source shelled out to a tool, replayed a bundle, or ingested native events.
 
 ### Why C here
 
 - The kernel UAPI boundary (netlink `sockaddr_nl`, `/dev/kmsg` record framing, future `libudev` and `libbpf`) is where C headers and `extern "C"` libraries live natively.
-- A versioned POD C ABI is reusable from Python `ctypes`, Go `cgo`, or a container sidecar, not just this crate.
-- `da_event` is layout-checked on every build: `_Static_assert`-style runtime checks plus `da-collector-sys` layout tests compare the C `sizeof`/`_Alignof` against Rust's `size_of`/`align_of`.
-
-### Why Rust for the rest
-
-Parsing, correlation, graph traversal, scenario execution, and serialization are memory-safe and typed in Rust. The C layer never sees JSON or YAML.
+- A versioned POD C ABI is reusable from Python `ctypes`, Go `cgo`, or a container sidecar.
+- Parsing, correlation, graph traversal, scenario execution, and serialization stay in typed C structures and are emitted as JSON, YAML, CSV, or Markdown.
 
 ## Build and test
 
 ```sh
-# Default: shell-out collector, portable (works on macOS for development)
-cargo build --release
-cargo test
-cargo clippy --all-targets -- -D warnings
-
-# Native Linux collector (requires clang + libclang for bindgen)
-cargo test --features native
-cargo clippy --features native --all-targets -- -D warnings
+make
+make test
+./build/driveranalyzer --help
 ```
 
-Optional features on `da-collector-sys` / `da-collector` (and root):
-
-- `native` — build and link `c/`. Enables `DriverAnalyzer::linux_native`.
-- `udev` — link `libudev` and enable the libudev enumeration collector.
-- `ebpf` — link `libbpf`/`libelf`/`zlib` and enable the eBPF collector hook. The loadable programs and loader are the next phase; the ABI event kinds (`DA_EV_PROBE_FAILURE`, `DA_EV_LOCK_CONTENTION`, `DA_EV_MODULE_LOAD`) and `DA_SRC_EBPF` are already reserved.
+Requirements: a C11 compiler, `make`, and `libyaml`. The native Linux collectors are compiled into the C binary.
 
 ## CLI
 
