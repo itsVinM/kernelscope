@@ -11,7 +11,13 @@ jobs:
     container: rockylinux:9
     steps:
       - name: Install base toolchain
-        run: dnf install -y --setopt=install_weak_deps=False git gcc make pkgconf-pkg-config libyaml-devel
+        run: |
+          # libyaml-devel lives in Rocky Linux's CodeReady Builder (CRB) repo,
+          # which is disabled in the minimal container image by default.
+          dnf install -y --setopt=install_weak_deps=False dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install -y --setopt=install_weak_deps=False \
+            git gcc make pkgconf-pkg-config libyaml-devel
 
       - uses: actions/checkout@v4
 
