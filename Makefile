@@ -9,8 +9,12 @@ LDLIBS += $(YAML_LIBS)
 
 BUILD_DIR := build
 BINARY := $(BUILD_DIR)/driveranalyzer
+TEST_BINARY := $(BUILD_DIR)/test_kernelscope
 SOURCES := $(wildcard src/*.c)
 OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
+LIB_OBJECTS := $(filter-out $(BUILD_DIR)/main.o,$(OBJECTS))
+TEST_SOURCES := $(wildcard tests/*.c)
+TEST_OBJECTS := $(patsubst tests/%.c,$(BUILD_DIR)/tests/%.o,$(TEST_SOURCES))
 
 .PHONY: all clean test
 
@@ -24,7 +28,17 @@ $(BUILD_DIR)/%.o: src/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-test: $(BINARY)
+$(BUILD_DIR)/tests/%.o: tests/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) -Isrc $(CFLAGS) -c $< -o $@
+
+$(TEST_BINARY): $(TEST_OBJECTS) $(LIB_OBJECTS)
+	@mkdir -p $(@D)
+	$(CC) $(LDFLAGS) -o $@ $(TEST_OBJECTS) $(LIB_OBJECTS) $(LDLIBS)
+
+test: $(BINARY) $(TEST_BINARY)
+	$(TEST_BINARY) tests/fixtures/bundle tests/fixtures/incomplete examples/analyze.yaml
+	sh tests/cli_test.sh $(BINARY) tests/fixtures/bundle tests/fixtures/incomplete examples/analyze.yaml
 	$(BINARY) analyze demo --format json >/dev/null
 	$(BINARY) analyze summary --instrument mockanalyze --format json >/dev/null
 

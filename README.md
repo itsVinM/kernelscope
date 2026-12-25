@@ -17,11 +17,13 @@ A C11 Linux driver-stack analyzer. It collects kernel modules, USB/PCI devices, 
 
 ## Build and test
 
-Requires a C11 compiler, `make`, `pkg-config`, `libyaml`, and Linux tools for shell collection.
+Requires a C11 compiler, `make`, `pkg-config`, and `libyaml`. Live shell
+collection also needs `lsmod`, `lsusb`, `lspci`, and `dmesg` from
+`kmod`, `usbutils`, `pciutils`, and util-linux.
 
 ```sh
-make
-make test
+make            # build build/driveranalyzer
+make test       # unit, fixture/CLI, and CLI smoke checks
 ./build/driveranalyzer --help
 ```
 
@@ -29,6 +31,7 @@ make test
 
 ```sh
 ./build/driveranalyzer analyze demo --format json
+./build/driveranalyzer analyze files bundle --host lab-host --format json
 ./build/driveranalyzer analyze linux --window 1h --host lab-host
 ./build/driveranalyzer analyze linux --native --window 1h --host lab-host
 
@@ -41,7 +44,8 @@ make test
 ./build/driveranalyzer report run.json --format md --out run.md
 ```
 
-Replay a directory of collected command output with `analyze files <dir> --platform linux --host <name> --out snapshot.json`. Native access may need elevated privileges; unavailable collectors become a `source_unavailable` finding instead of aborting analysis.
+Replay a directory of collected command output (for example the checked-in
+`bundle/`) with `analyze files <dir> --platform linux --host <name> --out snapshot.json`. Native access may need elevated privileges; unavailable collectors become a `source_unavailable` finding instead of aborting analysis.
 
 ## Docker
 
@@ -62,6 +66,8 @@ include/     Public C APIs and data types
 src/         Collectors, engine, parsers, CLI, and reporters
 container/   Container image
 examples/    Sample lab configuration and scenario
+bundle/      Sample evidence bundle for analyze files
+tests/       Unit, fixture, replay, and CLI tests
 ```
 
 For architecture, the source map, CI, and Docker details, see [docs/development.md](docs/development.md).

@@ -1,0 +1,5 @@
+0000:00:14.0 USB controller [0c03]: Intel Corporation Sunrise Point-LP USB 3.0 xHCI Controller [8086:9ded]
+	Kernel driver in use: xhci_hcd
+0000:00:1f.6 Ethernet controller [0200]: Intel Corporation Ethernet Connection I219-V [8086:1570]
+	Kernel driver in use: e1000e
+0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation TU117M [10de:1f91]

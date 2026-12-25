@@ -1,0 +1,2 @@
+[Mon Nov 28 10:12:00 2026] usb 1-1: driver failed to bind
+[Mon Nov 28 10:12:05 2026] usb 1-1: new device detected

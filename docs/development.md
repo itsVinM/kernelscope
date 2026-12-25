@@ -92,11 +92,26 @@ allocation, file/process helpers and string utilities.
 
 ### Current verification scope
 
-There is no unit-test harness for the parsers, graph builder or findings. The
-only automated checks are `make test`'s two smoke commands (`analyze demo` and
-`analyze summary --instrument mockanalyze`). Treat those as smoke coverage, not
-proof of edge-case correctness; add fixture-based tests before relying on a
-change to a parser or finding rule.
+`make test` builds and runs two layers of automated checks before the CLI smoke
+commands:
+
+- `tests/test_kernelscope.c` links the engine directly and checks the parser
+  edge cases (`lsmod` comma-separated users, `lsusb`/proc USB formats, PCI IDs
+  and drivers, dmesg timestamps), graph nodes/edges and module-cycle findings,
+  the files backend on complete and partial bundles, mock scenario/config
+  parsing, JSON/YAML/CSV/Markdown report conversion, the `DADUMP01` queue
+  round-trip, and native replay including a recorded source error and
+  `source_unavailable` finding.
+- `tests/cli_test.sh` runs the binary against fixture bundles and checks JSON,
+  YAML, CSV, Markdown, batch `run`, `report`, and error-envelope output.
+- The original `analyze demo` and `analyze summary` smoke commands still run.
+
+These checks are hermetic: they use checked-in fixtures and generated replay
+dumps rather than host `lsmod`/`dmesg`/Docker access, so they run on Linux CI
+and macOS developer machines. They do not integration-test live sysfs, kmsg,
+udev, netlink, eBPF, `/dev/kmsg` privileges, Docker collection, or the
+container backend; verify those manually on a Linux host or via the Docker
+lab. `src/bpf.c` remains an `ENOTSUP` stub.
 
 ## Code map
 
@@ -114,6 +129,9 @@ change to a parser or finding rule.
 | `src/config.c`, `scenario.c`, `yaml.c`, `value.c` | Config/scenario parsing and data serialization |
 | `src/report.c`, `src/util.c` | Envelope/text emission, CSV/Markdown, shared helpers |
 | `examples/` | `analyze.yaml` scenario and `lab.yaml` configured analyzer sample |
+| `bundle/` | Sample `modules.txt`, `lsusb.txt`, `lspci.txt`, `dmesg.txt` evidence bundle |
+| `tests/test_kernelscope.c`, `tests/cli_test.sh` | Unit/replay/backend tests and fixture-based CLI contract tests |
+| `tests/fixtures/` | Complete and partial evidence bundles used by the tests |
 | `container/Dockerfile`, `compose.yaml` | Image and Compose lab environment |
 
 ## Local development
@@ -124,10 +142,11 @@ headers/libraries, and (for shell collection) `lsmod`, `lsusb`, `lspci` and
 
 ```sh
 make                       # build build/driveranalyzer
-make test                  # two smoke commands
+make test                  # unit + replay + fixture/CLI tests and smoke checks
 ./build/driveranalyzer --help
 
-# Fixture and basic analysis
+# Fixture bundle and basic analysis
+./build/driveranalyzer analyze files bundle --host lab-host --format json
 ./build/driveranalyzer analyze demo --format json
 ./build/driveranalyzer analyze linux --window 1h --host lab-host
 ./build/driveranalyzer analyze linux --native --window 1h --host lab-host
@@ -154,12 +173,14 @@ The workflow runs on pushes to `main` and pull requests in a single `c` job:
 - installs `dnf-plugins-core`, enables the CRB repository, and installs
   `git`, `gcc`, `make`, `pkgconf-pkg-config` and `libyaml-devel` (the minimal
   Rocky image has CRB disabled, so `libyaml-devel` is otherwise unavailable);
-- runs `make clean && make`, then `make test`.
+- runs `make clean && make`, then `make test`, which builds
+  `build/test_kernelscope`, runs unit/fixture/replay tests and
+  `tests/cli_test.sh` against the binary, then runs the two smoke commands.
 
-CI does not use Docker Compose and does not run fixture or unit tests beyond
-the two `make test` smoke checks. The local source tree also includes generated
-`build/` objects from previous local builds; they are ignored by Git and
-`make clean` removes them.
+CI does not use Docker Compose and does not access live kernel collectors,
+udev/netlink/eBPF, or Docker. Those remain manual Linux checks. The local
+source tree may contain generated `build/` objects from previous local builds;
+they are ignored by Git and `make clean` removes them.
 
 ## Docker (`container/Dockerfile`, `compose.yaml`)
 

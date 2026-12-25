@@ -406,8 +406,19 @@ int da_parse_modules(const char *text, da_snapshot *snap) {
                 str_starts_with(tok, "0x")) {
                 continue;
             }
-            DA_VEC_PUSH(module.used_by, module.used_by_len, module.used_by_cap,
-                        char *, da_xstrdup(tok));
+            char *piece = tok;
+            while (piece && *piece) {
+                char *comma = strchr(piece, ',');
+                if (comma) {
+                    *comma = '\0';
+                }
+                if (*piece) {
+                    DA_VEC_PUSH(module.used_by, module.used_by_len,
+                                module.used_by_cap, char *,
+                                da_xstrdup(piece));
+                }
+                piece = comma ? comma + 1 : NULL;
+            }
         }
         da_snapshot_push_module(snap, module);
         free(line);
@@ -772,6 +783,14 @@ int da_build_graph(const da_snapshot *snap, da_graph *out) {
         const char *values[] = {refs, size};
         graph_add_node(out, id, DA_NODE_MODULE, m->name, keys, values,
                        DA_ARRAY_LEN(keys));
+        free(id);
+    }
+    for (size_t i = 0; i < snap->modules_len; i++) {
+        const da_module_info *m = &snap->modules[i];
+        da_buf idbuf;
+        da_buf_init(&idbuf);
+        da_buf_printf(&idbuf, "module:%s", m->name);
+        char *id = da_buf_detach(&idbuf);
         for (size_t j = 0; j < m->used_by_len; j++) {
             const char *user = m->used_by[j];
             da_buf userbuf;
